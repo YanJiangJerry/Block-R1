@@ -1,9 +1,67 @@
 """Utility functions for diffusion large language models training."""
 
+import inspect
 import math
 from typing import Any, Callable, Dict, List, MutableMapping, Optional
 
 import torch
+
+
+def ensure_robust_lora_config_patch() -> None:
+    """
+    Patch ``LoraConfig.__init__`` to ignore unknown kwargs across PEFT versions.
+
+    Must be idempotent: ``run_train`` and ``run_multi_train`` both call this.
+    A second patch that wraps the wrapper would drop all named args (e.g.
+    ``target_modules``) and break ``get_peft_model``.
+    """
+    from peft import LoraConfig
+
+    if getattr(LoraConfig.__init__, "_dllm_r1_lora_patch", False):
+        return
+
+    _orig_lora_init = LoraConfig.__init__
+
+    def _robust_lora_init(self, *args, **kwargs):
+        valid_params = set(inspect.signature(_orig_lora_init).parameters.keys())
+        clean_kwargs = {k: v for k, v in kwargs.items() if k in valid_params}
+        _orig_lora_init(self, *args, **clean_kwargs)
+
+    _robust_lora_init._dllm_r1_lora_patch = True
+    LoraConfig.__init__ = _robust_lora_init
+
+
+def ensure_grpo_allow_num_generations_one() -> None:
+    """
+    Allow ``num_generations=1`` in TRL GRPOTrainer (required by OPSD).
+
+    d-OPSD patches TRL to use ``range(1, ...)`` instead of ``range(2, ...)``.
+    """
+    import builtins
+
+    from trl.trainer.grpo_trainer import GRPOTrainer
+
+    if getattr(GRPOTrainer, "_dllm_opsd_ng1_patch", False):
+        return
+
+    _orig_init = GRPOTrainer.__init__
+    _builtins_range = builtins.range
+
+    class _RangeAllowOne:
+        def __call__(self, start, *rest):
+            if start == 2 and rest:
+                start = 1
+            return _builtins_range(start, *rest)
+
+    def _wrapped_grpo_init(self, *args, **kwargs):
+        builtins.range = _RangeAllowOne()
+        try:
+            _orig_init(self, *args, **kwargs)
+        finally:
+            builtins.range = _builtins_range
+
+    GRPOTrainer.__init__ = _wrapped_grpo_init
+    GRPOTrainer._dllm_opsd_ng1_patch = True
 
 
 def grpo_group_normalized_advantages(
@@ -347,3 +405,54 @@ def prefill_answer_structure(
     x[:, seq_end - suffix_len : seq_end] = suffix_tensor
 
     return x
+
+
+def fix_lr_scheduler_after_deepspeed(trainer, state, *, label: str = "Trainer") -> None:
+    """Rebuild LR scheduler when DeepSpeed changes optimizer param_groups count."""
+    if trainer.optimizer is None or trainer.lr_scheduler is None:
+        return
+    base_lrs = getattr(trainer.lr_scheduler, "base_lrs", None)
+    if base_lrs is None:
+        return
+    n_opt = len(trainer.optimizer.param_groups)
+    n_base = len(base_lrs)
+    if n_opt == n_base:
+        return
+    num_steps = int(
+        getattr(state, "max_steps", 0) or getattr(trainer.args, "max_steps", 0) or 0
+    )
+    if num_steps <= 0:
+        return
+    print(
+        f"[{label}] Rebuilding lr_scheduler: optimizer param_groups={n_opt}, "
+        f"scheduler base_lrs={n_base} (DeepSpeed param-group mismatch)."
+    )
+    trainer.lr_scheduler = None
+    trainer._created_lr_scheduler = False
+    trainer.create_scheduler(num_training_steps=num_steps, optimizer=trainer.optimizer)
+
+
+def register_deepspeed_scheduler_fix(trainer, *, label: str = "Trainer") -> None:
+    """Register on_train_begin callback to fix LR scheduler / DeepSpeed param-group mismatch."""
+    if getattr(trainer, "_deepspeed_scheduler_fix_added", False):
+        return
+    from transformers import TrainerCallback
+
+    class _DeepSpeedSchedulerFix(TrainerCallback):
+        def __init__(self, t):
+            self._trainer = t
+
+        def on_train_begin(self, args, state, control, **kwargs):
+            fix_lr_scheduler_after_deepspeed(self._trainer, state, label=label)
+
+    trainer.add_callback(_DeepSpeedSchedulerFix(trainer))
+    trainer._deepspeed_scheduler_fix_added = True
+
+
+def round_trainer_log_epoch(
+    logs: MutableMapping[str, Any], *, decimals: int = 6
+) -> MutableMapping[str, Any]:
+    """Round ``epoch`` in trainer console/WandB logs for readable output."""
+    if "epoch" in logs:
+        logs["epoch"] = round(float(logs["epoch"]), decimals)
+    return logs

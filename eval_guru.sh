@@ -4,7 +4,7 @@
 # =============================================================================
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-export PYTHONPATH=/home/<YOUR_USERNAME>/<YOUR_WORKDIR>/dLLM-R1:${PYTHONPATH:-}
+export PYTHONPATH="${SCRIPT_DIR}:${SCRIPT_DIR}/rl${PYTHONPATH:+:${PYTHONPATH}}"
 cd "$SCRIPT_DIR" || exit 1
 
 module --ignore_cache load gcc/12.3.0 2>/dev/null || true

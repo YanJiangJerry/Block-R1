@@ -6,9 +6,9 @@
 #SBATCH --cpus-per-task=10
 #SBATCH --mem=200G
 #SBATCH --time=100:00:00
-#SBATCH --partition=gpu_sxm
-#SBATCH --qos=sxm
-#SBATCH --gres=gpu:h100:4
+#SBATCH --partition=<YOUR_PARTITION>
+#SBATCH --qos=<YOUR_QOS>
+#SBATCH --gres=gpu:4
 #SBATCH --account=<YOUR_ACCOUNT>
 #SBATCH -o ./logs/%A.output
 #SBATCH -e ./logs/%A.error
@@ -21,6 +21,10 @@
 # module load anaconda3/2022.05
 
 # source activate /home/<YOUR_USERNAME>/<YOUR_WORKDIR>/envs/reason
+
+_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../../env_common.sh
+source "${_SCRIPT_DIR}/../../env_common.sh"
 
 export BASE_DATA="${BASE_DATA:-data}"
 echo "Saving to $BASE_DATA"

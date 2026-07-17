@@ -1,5 +1,8 @@
 """
-StableDRL / SPG+SNIS core from StableDRL official implementation.
+StableDRL core: SPG bounds, ELBO/EUBO mixing, and optional SNIS.
+
+Helpers used by :class:`StableDRLTrainer` for trajectory scoring and the
+sequence-level policy gradient objective.
 """
 import torch
 import torch.nn.functional as F
@@ -232,6 +235,11 @@ def generate_spg(
                         )
 
                         logits = model(x_, attention_mask=attn_mask_cfg).logits
+                        if logits is None:
+                            raise RuntimeError(
+                                "SDAR forward returned logits=None in generate_spg "
+                                "(cfg path). Disable fuse_cross_entropy or use a logits-producing forward."
+                            )
                         logits = apply_dream_logits_shift(logits, model)
                         logits, un_logits = torch.chunk(logits, 2, dim=0)
                         logits = un_logits + (cfg_scale + 1) * (logits - un_logits)
@@ -242,6 +250,11 @@ def generate_spg(
                                 model, attention_mask_full
                             ),
                         ).logits
+                        if logits is None:
+                            raise RuntimeError(
+                                "SDAR forward returned logits=None in generate_spg. "
+                                "Disable fuse_cross_entropy or use a logits-producing forward."
+                            )
                         logits = apply_dream_logits_shift(logits, model)
 
                     # Apply Gumbel noise (L231-234)
@@ -471,12 +484,10 @@ def forward_process_spg(batch, prompt_index, mask_id, seed=None, completion_mask
                 is_mask_next = indices_block < mask_num.unsqueeze(2)
 
                 block_start = prompt_len + mask_block_idx[i, j] * block_length
-
-                if mask_block_idx[i, j] == num_blocks - 1 and mask_length == block_length:
-                    is_mask_following[i, j, block_start:] = is_mask_next[0, 0][torch.randperm(block_length)]
-                else:
-                    block_end = block_start + mask_length
-                    is_mask_following[i, j, block_start:block_end] = is_mask_next[0, 0, :mask_length][torch.randperm(mask_length)]
+                block_end = block_start + mask_length
+                is_mask_following[i, j, block_start:block_end] = is_mask_next[0, 0, :mask_length][
+                    torch.randperm(mask_length)
+                ]
 
         completion_mask_append = torch.cat((torch.ones(b, num_t, prompt_len, dtype=torch.bool, device=device), completion_mask.unsqueeze(1).repeat(1, num_t, 1)), dim=2).to(torch.bool)
 

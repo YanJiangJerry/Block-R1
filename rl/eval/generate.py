@@ -4,12 +4,24 @@ import numpy as np
 import torch.nn.functional as F
 from tqdm import tqdm
 import torch.distributed as dist
+from typing import Optional
 
 from rl.trainers.train_utils import (
     get_mask_id,
-    is_dream_model,
     apply_dream_logits_shift,
 )
+from rl.llada2_compat import is_llada2_moe, generate_llada2
+
+
+def _tqdm_disable(explicit: Optional[bool] = None) -> bool:
+    if explicit is not None:
+        return explicit
+    try:
+        if dist.is_available() and dist.is_initialized():
+            return dist.get_rank() != 0
+    except Exception:
+        pass
+    return False
 
 
 def add_gumbel_noise(logits, temperature):
@@ -60,6 +72,7 @@ def generate(
     cfg_scale=0.0,
     remasking="low_confidence",
     mask_id=None,
+    disable_bar=None,
 ):
     # R1 JSON / CLI edge cases may pass str; generation requires int (e.g. gen_length % block_length).
     gen_length = int(gen_length)
@@ -69,6 +82,20 @@ def generate(
     # Auto-detect mask_id from tokenizer or model config if not provided
     if mask_id is None:
         mask_id = get_mask_id(tokenizer=tokenizer, model=model)
+
+    if is_llada2_moe(model):
+        return generate_llada2(
+            model,
+            prompt,
+            tokenizer=tokenizer,
+            steps=steps,
+            gen_length=gen_length,
+            block_length=block_length,
+            temperature=temperature,
+            cfg_scale=cfg_scale,
+            remasking=remasking,
+            mask_id=mask_id,
+        )
 
     start_time = time.time()
     bs = prompt.shape[0]
@@ -86,7 +113,7 @@ def generate(
     assert gen_length % block_length == 0
     num_blocks = gen_length // block_length
     steps_per_block = max(1, steps // num_blocks)
-    for num_block in tqdm(range(num_blocks), disable=(dist.get_rank() != 0)):
+    for num_block in tqdm(range(num_blocks), disable=_tqdm_disable(disable_bar)):
         start_idx = prompt.shape[1] + num_block * block_length
         end_idx = prompt.shape[1] + (num_block + 1) * block_length
 

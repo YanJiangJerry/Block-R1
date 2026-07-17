@@ -1,5 +1,8 @@
 """
-This code follows wd1 official implementation.
+wd1 trainer (PSR + NSR) for dLLM-RL.
+
+Same masked-diffusion rollout as DiffuGRPO, but the update uses positive /
+negative sample reweighting (PSR + NSR) instead of a single clipped PG loss.
 """
 
 import warnings
@@ -122,22 +125,9 @@ class RevDiffuGRPOTrainer(GRPOTrainer):
         return model(input_ids)
 
     def evaluate(self, eval_dataset=None, ignore_keys=None, metric_key_prefix="eval"):
-        # Skip the normal evaluation and just run the callbacks
-        self._memory_tracker.start()
-        metrics = {}
+        from rl.trainers.eval_callback import dispatch_trainer_eval_callbacks
 
-        # Run callbacks
-        for callback in self.callback_handler.callbacks:
-            callback.on_evaluate(
-                self.args,
-                self.state,
-                self.control,
-                accelerator=self.accelerator,
-                model=self.model,
-            )
-
-        self._memory_tracker.stop_and_update_metrics(metrics)
-        return metrics
+        return dispatch_trainer_eval_callbacks(self)
 
     def compute_loss(
         self, model, inputs, return_outputs=False, num_items_in_batch=None
@@ -714,6 +704,10 @@ class RevDiffuGRPOTrainer(GRPOTrainer):
         entropy_rewards_tensor = gather(entropy_rewards_tensor)
         rewards += entropy_rewards_tensor.to(rewards.device)
 
+        adjust = getattr(self, "_maybe_adjust_rollout_rewards", None)
+        if adjust is not None:
+            rewards = adjust(rewards, device)
+
         # GRPO advantages: (r - group_mean) / (group_std + eps); zero when std ~ 0.
         # Aligns with TRL GRPO and stabilizes multi-domain batches vs raw centered rewards.
         advantages, std_grouped_rewards, zero_std_ratio = (
@@ -826,8 +820,13 @@ class RevDiffuGRPOTrainer(GRPOTrainer):
                         "completion": completions_to_log,
                         "reward": rewards.tolist(),
                     }
+                    from rl.trainers.wandb_utils import log_wandb
+
                     df = pd.DataFrame(table)
-                    wandb.log({"completions": wandb.Table(dataframe=df)})
+                    log_wandb(
+                        self.state.global_step,
+                        {"completions": wandb.Table(dataframe=df)},
+                    )
 
         return {
             "prompt_ids": prompt_ids,

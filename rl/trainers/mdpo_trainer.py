@@ -1,5 +1,8 @@
 """
-This code follows MDPO's implementation
+MDPO (Masked Diffusion Policy Optimization) trainer.
+
+Extends :class:`GDPOTrainer` with an MDPO-style clipped policy loss over
+selected denoising micro-steps (top-|advantage| steps from the trajectory).
 """
 
 from itertools import groupby

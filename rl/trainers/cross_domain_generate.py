@@ -478,8 +478,7 @@ class _R1Mixin:
         self._current_r1_domains: Optional[List[str]] = None
         self._r1_proto_keys: Optional[List[str]] = None
 
-    # ---- override generate: per-sample block sizes ----
-
+    # This is our per-sample block sizes 
     def generate(self, model, prompt, block_length=32, **kwargs):
         """Each sample in the batch gets a different block size (GRPO diversity)."""
         from rl.trainers.block_r1_trainer import snap_block_size_for_gen_length
@@ -508,14 +507,24 @@ class _R1Mixin:
             for j, b in enumerate(block_sizes):
                 groups[int(b)].append(j)
 
+            # This is the per-sample block sizes generation, we first group the samples by block size, then generate the completions for each group.
+            # The block size is the best block size for each sample in the Block R1 Dataset.
             slices = [None] * bs
+            base_scatter = kwargs.pop("d2_scatter_indices", None)
             for block_size, indices in groups.items():
                 idx_tensor = torch.tensor(
                     indices, dtype=torch.long, device=prompt.device,
                 )
                 sub_prompt = prompt[idx_tensor]
+                sub_kw = dict(kwargs)
+                if base_scatter is not None:
+                    sub_kw["d2_scatter_indices"] = [
+                        int(base_scatter[j]) for j in indices
+                    ]
+                else:
+                    sub_kw["d2_scatter_indices"] = [int(j) for j in indices]
                 sub_out = super().generate(
-                    model, sub_prompt, block_length=block_size, **kwargs,
+                    model, sub_prompt, block_length=block_size, **sub_kw,
                 )
                 for li, gi in enumerate(indices):
                     slices[gi] = sub_out[li: li + 1]
@@ -533,13 +542,21 @@ class _R1Mixin:
             groups[b].append(j)
 
         slices = [None] * bs
+        base_scatter = kwargs.pop("d2_scatter_indices", None)
         for block_size, indices in groups.items():
             idx_tensor = torch.tensor(
                 indices, dtype=torch.long, device=prompt.device,
             )
             sub_prompt = prompt[idx_tensor]
+            sub_kw = dict(kwargs)
+            if base_scatter is not None:
+                sub_kw["d2_scatter_indices"] = [
+                    int(base_scatter[j]) for j in indices
+                ]
+            else:
+                sub_kw["d2_scatter_indices"] = [int(j) for j in indices]
             sub_out = super().generate(
-                model, sub_prompt, block_length=block_size, **kwargs,
+                model, sub_prompt, block_length=block_size, **sub_kw,
             )
             for li, gi in enumerate(indices):
                 slices[gi] = sub_out[li: li + 1]
@@ -563,6 +580,15 @@ class _R1Mixin:
             will_generate = (not in_eval_loop) and (
                 self.state.global_step % ni == 0
             )
+            # d2-StepMerge only regenerates every d2_N micro-steps; Diffu-buffer
+            # paths (b1_d2 / LLaDA2-MoE) regenerate every GA slot like DiffuGRPO.
+            if will_generate and hasattr(self, "_d2_N"):
+                use_diffu_buf = bool(
+                    getattr(self, "_d2_use_diffu_buffer", lambda: False)()
+                )
+                d2_n = int(getattr(self, "_d2_N", 1) or 1)
+                if (not use_diffu_buf) and d2_n > 1:
+                    will_generate = (int(getattr(self, "_step", 0) or 0) % d2_n) == 0
             if will_generate:
                 fb = int(getattr(self.args, "block_length", 32) or 32)
                 self._r1_sample_block_sizes = []
@@ -595,6 +621,13 @@ class _R1Mixin:
             will_generate = (not in_eval_loop) and (
                 self.state.global_step % ni == 0
             )
+            if will_generate and hasattr(self, "_d2_N"):
+                use_diffu_buf = bool(
+                    getattr(self, "_d2_use_diffu_buffer", lambda: False)()
+                )
+                d2_n = int(getattr(self, "_d2_N", 1) or 1)
+                if (not use_diffu_buf) and d2_n > 1:
+                    will_generate = (int(getattr(self, "_step", 0) or 0) % d2_n) == 0
             if will_generate:
                 self._r1_sample_block_sizes = []
                 self.block_size_controller.reset_assignment()
@@ -707,6 +740,11 @@ def _get_d1_trainer():
     return DiffuGRPOTrainer
 
 
+def _get_d2_trainer():
+    from rl.trainers.d2_grpo_trainer import D2GRPOTrainer
+    return D2GRPOTrainer
+
+
 def _get_gdpo_trainer():
     from rl.trainers.gdpo_trainer import GDPOTrainer
     return GDPOTrainer
@@ -727,6 +765,37 @@ def _get_espo_trainer():
     return ESPOTrainer
 
 
+def _get_just_grpo_trainer():
+    from rl.trainers.just_grpo_trainer import JustGRPOTrainer
+    return JustGRPOTrainer
+
+
+def _get_opsd_trainer():
+    from rl.trainers.opsd_trainer import OPSDTrainer
+    return OPSDTrainer
+
+
+def _get_gdsd_trainer():
+    from rl.trainers.gdsd_trainer import GDSDTrainer
+    return GDSDTrainer
+
+
+class R1OPSDTrainer(_R1Mixin, _get_opsd_trainer()):
+    """R1 + OPSD (on-policy self-distillation)."""
+
+    def __init__(self, *args, block_size_controller=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._init_r1(block_size_controller)
+
+
+class R1GDSDTrainer(_R1Mixin, _get_gdsd_trainer()):
+    """R1 + GDSD."""
+
+    def __init__(self, *args, block_size_controller=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._init_r1(block_size_controller)
+
+
 class R1WD1Trainer(_R1Mixin, _get_wd1_trainer()):
     """R1 + WD1 (NSR+PSR)."""
     def __init__(self, *args, block_size_controller=None, **kwargs):
@@ -736,6 +805,13 @@ class R1WD1Trainer(_R1Mixin, _get_wd1_trainer()):
 
 class R1D1Trainer(_R1Mixin, _get_d1_trainer()):
     """R1 + D1 (clipped GRPO)."""
+    def __init__(self, *args, block_size_controller=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._init_r1(block_size_controller)
+
+
+class R1D2Trainer(_R1Mixin, _get_d2_trainer()):
+    """R1 + d2-StepMerge."""
     def __init__(self, *args, block_size_controller=None, **kwargs):
         super().__init__(*args, **kwargs)
         self._init_r1(block_size_controller)
@@ -771,6 +847,14 @@ class R1ESPOTrainer(_R1Mixin, _get_espo_trainer()):
         self._init_r1(block_size_controller)
 
 
+class R1JustGRPOTrainer(_R1Mixin, _get_just_grpo_trainer()):
+    """R1 + JustGRPO (AR rollout + exact AR log-prob GRPO)."""
+
+    def __init__(self, *args, block_size_controller=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._init_r1(block_size_controller)
+
+
 R1_TRAINER_MAP = {
     "r1_wd1": R1WD1Trainer,
     # b1 variants: same R1 trainer class, but run_multi_train will set base_algo to b1_*,
@@ -778,6 +862,8 @@ R1_TRAINER_MAP = {
     "r1_b1_wll": R1WD1Trainer,
     "r1_d1": R1D1Trainer,
     "r1_b1_d1": R1D1Trainer,
+    "r1_d2": R1D2Trainer,
+    "r1_b1_d2": R1D2Trainer,
     "r1_gdpo": R1GDPOTrainer,
     "r1_b1_gdpo": R1GDPOTrainer,
     "r1_mdpo": R1MDPOTrainer,
@@ -786,6 +872,12 @@ R1_TRAINER_MAP = {
     "r1_b1_stable_drl": R1StableDRLTrainer,
     "r1_espo": R1ESPOTrainer,
     "r1_b1_espo": R1ESPOTrainer,
+    "r1_just_grpo": R1JustGRPOTrainer,
+    "r1_b1_just_grpo": R1JustGRPOTrainer,
+    "r1_opsd": R1OPSDTrainer,
+    "r1_b1_opsd": R1OPSDTrainer,
+    "r1_gdsd": R1GDSDTrainer,
+    "r1_b1_gdsd": R1GDSDTrainer,
 }
 
 

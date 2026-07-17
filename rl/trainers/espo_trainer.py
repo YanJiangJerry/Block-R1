@@ -1,3 +1,10 @@
+"""
+ESPO trainer for dLLM-RL.
+
+ELBO-based sequence-level policy optimization: Monte-Carlo remasking for
+sequence log-likelihoods, then a clipped GRPO-style ratio on those ELBO scores.
+"""
+
 import math
 import random
 from typing import Any, Callable, Optional, Union
@@ -451,20 +458,9 @@ class ESPOTrainer(GRPOTrainer):
         return inputs
 
     def evaluate(self, eval_dataset=None, ignore_keys=None, metric_key_prefix="eval"):
-        # 与 DiffuGRPOTrainer 一致：跳过 HF 默认 evaluation_loop（其 batch 为 dict，
-        # 与 GRPO 期望的「样本 dict 列表」不兼容）。周期性评测由 AccuracyEvalCallback 等完成。
-        self._memory_tracker.start()
-        metrics = {}
-        for callback in self.callback_handler.callbacks:
-            callback.on_evaluate(
-                self.args,
-                self.state,
-                self.control,
-                accelerator=self.accelerator,
-                model=self.model,
-            )
-        self._memory_tracker.stop_and_update_metrics(metrics)
-        return metrics
+        from rl.trainers.eval_callback import dispatch_trainer_eval_callbacks
+
+        return dispatch_trainer_eval_callbacks(self)
 
     def _generate_and_score_completions(self, inputs):
         if self.control.should_evaluate:
@@ -512,17 +508,81 @@ class ESPOTrainer(GRPOTrainer):
             generation_batch_size = int(getattr(self.args, "generation_batch_size", 4))
             prompt_completion_ids_all = []
             use_br1 = bool(getattr(self.args, "use_block_r1_dataset", False))
+            use_bgp = bool(getattr(self.args, "use_block_grpo", False)) and hasattr(
+                self, "_bgp_two_phase"
+            )
+            bgp_full_forced = None
+            bgp_all_sizes: list[int] = []
+            if use_bgp:
+                self._bgp_prepare_forced_sizes(int(prompt_ids.size(0)))
+                bgp_full_forced = self._bgp_forced_block_sizes
+
+            cfg = getattr(unwrapped_model, "config", None)
+            model_type = str(getattr(cfg, "model_type", "") or "").lower()
+            name = str(getattr(cfg, "name_or_path", "") or "")
+            is_llada = ("llada" in model_type) or ("LLaDA" in name)
+
             for i in range(0, prompt_ids.size(0), generation_batch_size):
                 end_idx = min(i + generation_batch_size, prompt_ids.size(0))
                 batch_prompt_ids = prompt_ids[i:end_idx]
                 batch_prompt_mask = prompt_mask[i:end_idx]
                 chunk_inputs = inputs[i:end_idx]
-                cfg = getattr(unwrapped_model, "config", None)
-                model_type = str(getattr(cfg, "model_type", "") or "").lower()
-                name = str(getattr(cfg, "name_or_path", "") or "")
-                is_llada = ("llada" in model_type) or ("LLaDA" in name)
 
-                if is_llada:
+                if use_bgp:
+                    if bgp_full_forced is not None:
+                        self._bgp_forced_block_sizes = bgp_full_forced[i:end_idx]
+                    else:
+                        self._bgp_forced_block_sizes = None
+                    mid = get_mask_id(
+                        tokenizer=self.processing_class, model=unwrapped_model
+                    )
+
+                    def _bgp_gen(model, prompt, gen_length, block_length, steps, **kw):
+                        sub_m = kw.get("prompt_mask", batch_prompt_mask)
+                        if is_llada:
+                            return self._llada_generate(
+                                model=model,
+                                attention_mask=sub_m,
+                                prompt=prompt,
+                                steps=steps,
+                                gen_length=gen_length,
+                                block_length=int(block_length),
+                                temperature=temperature,
+                                cfg_scale=cfg_scale,
+                                remasking=remasking,
+                                mask_id=mid,
+                            )
+                        from rl.trainers.stable_drl_svpo import generate_spg
+
+                        return generate_spg(
+                            model=model,
+                            prompt=prompt,
+                            steps=steps,
+                            gen_length=gen_length,
+                            block_length=int(block_length),
+                            temperature=temperature,
+                            cfg_scale=cfg_scale,
+                            remasking=remasking,
+                            mask_id=mid,
+                            prompt_mask=sub_m,
+                            use_fp16=bool(
+                                getattr(self.args, "fp16", False)
+                                or getattr(self.args, "bf16", False)
+                            ),
+                            tokenizer=self.processing_class,
+                        )
+
+                    batch_prompt_completion_ids = self._bgp_two_phase(
+                        _bgp_gen,
+                        unwrapped_model,
+                        batch_prompt_ids,
+                        steps=steps,
+                        prompt_mask=batch_prompt_mask,
+                    )
+                    if self._bgp_rollout_block_sizes:
+                        bgp_all_sizes.extend(int(x) for x in self._bgp_rollout_block_sizes)
+                    prompt_completion_ids_all.append(batch_prompt_completion_ids)
+                elif is_llada:
                     if use_br1 and chunk_inputs:
                         from rl.trainers.block_r1_trainer import snap_block_size_for_gen_length
 
@@ -594,6 +654,11 @@ class ESPOTrainer(GRPOTrainer):
                         mask_token_id=get_mask_id(tokenizer=self.processing_class, model=unwrapped_model),
                     )
                     prompt_completion_ids_all.append(out.sequences)
+
+            if use_bgp:
+                self._bgp_forced_block_sizes = bgp_full_forced
+                if bgp_all_sizes:
+                    self._bgp_rollout_block_sizes = bgp_all_sizes
 
             prompt_completion_ids = torch.cat(prompt_completion_ids_all, dim=0)
 
@@ -720,6 +785,10 @@ class ESPOTrainer(GRPOTrainer):
             rewards = (rewards_per_func * weights.unsqueeze(0)).nansum(dim=1)
         else:
             rewards = rewards_per_func.nansum(dim=1)
+
+        adjust = getattr(self, "_maybe_adjust_rollout_rewards", None)
+        if adjust is not None:
+            rewards = adjust(rewards, device)
 
         k = int(self.num_generations)
         scale_rewards = bool(getattr(self, "scale_rewards", False))

@@ -173,7 +173,15 @@ _BLOCK_R1_REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
     "countdown": ("prompt", "target", "numbers"),
     "sudoku": ("prompt", "puzzle", "solution"),
     "kodcode": ("prompt", "test_list"),
+    "mbpp": ("prompt", "test_list"),
+    "humaneval": ("prompt", "test_list"),
     "knights_and_knaves": ("prompt", "answer"),
+    "mmlu": ("prompt", "answer"),
+    "mmlu_pro": ("prompt", "answer"),
+    "hellaswag": ("prompt", "answer"),
+    "arc_c": ("prompt", "answer"),
+    "arc_e": ("prompt", "answer"),
+    "gpqa": ("prompt", "answer"),
 }
 
 

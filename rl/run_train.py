@@ -84,10 +84,19 @@ import torch.distributed as dist
 import wandb
 
 from data_utils import (
+    OPSD_CTD_SYSTEM_PROMPT,
+    OPSD_GSM_SYSTEM_PROMPT,
+    OPSD_SUDOKU_SYSTEM_PROMPT,
     get_countdown_questions,
+    build_opsd_loader_map,
+    get_countdown_questions_opsd,
     get_gsm8k_questions,
+    get_gsm8k_questions_opsd,
+    set_opsd_prompts,
     get_math_questions,
+    get_math_questions_opsd,
     get_sudoku_questions,
+    get_sudoku_questions_opsd,
     get_mbpp_questions,
     get_humaneval_questions,
     get_kodcode_light_rl_10k,
@@ -100,25 +109,13 @@ from data_utils import (
     get_knights_and_knaves_questions,
     set_random_seed,
     set_trainer_type,
+    apply_block_grpo_prompt_suffixes,
 )
 from peft import LoraConfig
 
-_orig_lora_init = LoraConfig.__init__
+from rl.trainers.train_utils import ensure_robust_lora_config_patch
 
-
-def _robust_lora_init(self, *args, **kwargs):
-    # Dynamically inspect the __init__ method to find valid parameters
-    valid_params = set(inspect.signature(_orig_lora_init).parameters.keys())
-
-    # Filter the kwargs: keep only keys that exist in valid_params
-    clean_kwargs = {k: v for k, v in kwargs.items() if k in valid_params}
-
-    # Call the original __init__ with the sanitized arguments
-    _orig_lora_init(self, *args, **clean_kwargs)
-
-
-# Apply the patch
-LoraConfig.__init__ = _robust_lora_init
+ensure_robust_lora_config_patch()
 
 # ---------------------------------------------------------------------------
 # Compatibility shim: inject TransformersKwargs into transformers.utils if the
@@ -164,14 +161,34 @@ from trl import ModelConfig, TrlParser
 from rl.trainers.diffu_grpo_config import DiffuGRPOConfig
 
 from rl.trainers.diffu_grpo_trainer import DiffuGRPOTrainer
+from rl.trainers.d2_grpo_trainer import D2GRPOTrainer
 from rl.trainers.stable_drl_trainer import StableDRLTrainer
-from rl.trainers.eval_callback import AccuracyEvalCallback
+from rl.trainers.opsd_trainer import OPSDTrainer
+from rl.trainers.gdsd_trainer import GDSDTrainer
+from rl.trainers.eval_callback import (
+    AccuracyEvalCallback,
+    BlockGRPOAccuracyEvalCallback,
+    BlockGRPOPredictEvalCallback,
+    BlockMemoryAccuracyEvalCallback,
+    block_grpo_per_domain_eval_callback,
+    block_memory_per_domain_eval_callback,
+)
 from rl.trainers.rev_grpo_ref_pol_trainer import RevDiffuRefPolGRPOTrainer
 from rl.trainers.wd1_grpo_trainer import RevDiffuGRPOTrainer
 from rl.trainers.rev_grpo_trainer_psr import RevPSRDiffuGRPOTrainer
 from rl.trainers.gdpo_trainer import GDPOTrainer
 from rl.trainers.mdpo_trainer import MDPOTrainer
 from rl.trainers.espo_trainer import ESPOTrainer
+from rl.trainers.just_grpo_trainer import JustGRPOTrainer
+from rl.trainers.block_grpo_trainer import get_block_grpo_trainer
+from rl.trainers.block_memory_trainer import get_block_memory_trainer
+
+from rl.trainers.cross_domain_generate import create_multi_domain_reward_func
+from rl.run_multi_train import (
+    DOMAIN_REWARD_MAP,
+    DOMAIN_TRAIN_LOADER,
+    create_multi_domain_dataset,
+)
 
 from rl.eval.countdown import CTDDataset
 from rl.eval.gsm8k import GSM8KDataset
@@ -187,6 +204,7 @@ from rl.eval.arc_c import ARCCDataset
 from rl.eval.arc_e import ARCEDataset
 from rl.eval.gpqa import GPQADataset
 from rl.eval.knights_and_knaves import KnightsAndKnavesDataset
+from rl.eval.eval_protocol import TRAINING_EVAL_SUBSAMPLE, build_eval_dataset_kwargs
 
 
 # Evaluation data from eval/*.py
@@ -206,53 +224,74 @@ DATASET_MAP = {
     "gpqa": GPQADataset,
     "knights_and_knaves": KnightsAndKnavesDataset,
 }
-# Quick validation random subsample sizes
-# SUB_SAMPLE_MAP = {
-#     "gsm8k": 500,
-#     "math": -1,
-#     "countdown": -1,
-#     "sudoku": -1,
-#     "mbpp": -1,
-#     "humaneval": -1,
-#     "kodcode": 500,
-#     "mmlu": 500,
-#     "mmlu_pro": 500,
-#     "hellaswag": 500,
-#     "arc_c": 500,
-#     "arc_e": 500,
-# }
-# Default to 500 samples for quick validation during development; set to -1 for full evaluation
-SUB_SAMPLE_MAP = {
-    "gsm8k": -1,
-    "math": -1,
-    "countdown": -1,
-    "sudoku": -1,
-    "mbpp": -1,
-    "humaneval": -1,
-    "kodcode": -1,
-    "knights_and_knaves": -1,
-    "mmlu": 500,
-    "mmlu_pro": 500,
-    "hellaswag": 500,
-    "arc_c": 500,
-    "arc_e": 500,
-    "gpqa": 500,
-}
-
+# Back-compat alias for block-grpo per-domain eval dataset construction.
+SUB_SAMPLE_MAP = TRAINING_EVAL_SUBSAMPLE
 
 def is_main_process():
     return not dist.is_initialized() or dist.get_rank() == 0
 
 
+def _training_attn_block_length(grpo_config) -> int:
+    """Block size for SDAR/LLaDA2 attention patches during training forwards."""
+    tt = str(getattr(grpo_config, "trainer_type", "") or "").lower()
+    if "just_grpo" in tt:
+        return int(getattr(grpo_config, "just_grpo_rollout_block_length", 1))
+    if tt.startswith("block_grpo_"):
+        return int(getattr(grpo_config, "block_length", 32))
+    return int(getattr(grpo_config, "block_length", 32))
+
+
+def _init_block_grpo_prompts_and_length(grpo_config) -> None:
+    """Apply Block-GRPO prompts before dataset map(); align completion length for candidates."""
+    from rl.trainers.block_grpo_utils import (
+        align_max_completion_length,
+        estimate_max_prefix_tokens,
+        parse_candidate_str,
+    )
+
+    tt = str(getattr(grpo_config, "trainer_type", "") or "").lower()
+    if not tt.startswith("block_grpo_"):
+        return
+    set_trainer_type("block_grpo")
+    raw = getattr(grpo_config, "block_grpo_block_size_candidates", "1,4,8,16,32,64")
+    cands = parse_candidate_str(raw) or [1, 4, 8, 16, 32, 64]
+    apply_block_grpo_prompt_suffixes(cands)
+    old_mc = int(grpo_config.max_completion_length)
+    new_mc = align_max_completion_length(
+        old_mc, cands, max_prefix_tokens=estimate_max_prefix_tokens(cands)
+    )
+    if new_mc != old_mc and is_main_process():
+        print(
+            f"[Block-GRPO] Adjusted max_completion_length {old_mc} -> {new_mc} "
+            f"so body length divides all candidates {cands}"
+        )
+    grpo_config.max_completion_length = new_mc
+
+
 def main(grpo_config, model_config):
     # Set seed for reproducibility
     set_random_seed(grpo_config.seed)
-    set_trainer_type(grpo_config.trainer_type)
+    tt_init = str(getattr(grpo_config, "trainer_type", "") or "").lower()
+    if tt_init.startswith("block_grpo_"):
+        _init_block_grpo_prompts_and_length(grpo_config)
+    elif tt_init.startswith("block_memory_"):
+        set_trainer_type(tt_init.replace("block_memory_", "", 1).strip())
+    elif "opsd" in tt_init:
+        set_opsd_prompts()
+    else:
+        set_trainer_type(grpo_config.trainer_type)
+
+    tt_is_opsd = "opsd" in tt_init
 
     # Load dataset and reward functions
     val_dataset = None
     if grpo_config.dataset == "gsm8k":
-        dataset = get_gsm8k_questions("train")
+        if tt_is_opsd:
+            dataset = get_gsm8k_questions_opsd(
+                "train", add_ref=bool(getattr(grpo_config, "opsd_add_ref", False))
+            )
+        else:
+            dataset = get_gsm8k_questions("train")
         # Format reward + correctness reward
         reward_functions = [
             xmlcount_reward_func,
@@ -261,7 +300,12 @@ def main(grpo_config, model_config):
         ]
 
     elif grpo_config.dataset == "math":
-        dataset = get_math_questions("train")
+        if tt_is_opsd:
+            dataset = get_math_questions_opsd(
+                "train", add_ref=bool(getattr(grpo_config, "opsd_add_ref", False))
+            )
+        else:
+            dataset = get_math_questions("train")
         # Format reward + correctness reward
         reward_functions = [
             correctness_reward_func_math,
@@ -269,26 +313,23 @@ def main(grpo_config, model_config):
         ]
 
     elif grpo_config.dataset == "countdown":
-        dataset = get_countdown_questions("train")
+        dataset = (
+            get_countdown_questions_opsd("train") if tt_is_opsd else get_countdown_questions("train")
+        )
         # Small data for quick test
         reward_functions = [
             countdown_reward_func,
         ]
 
     elif grpo_config.dataset == "sudoku":
-        dataset = get_sudoku_questions()
+        dataset = get_sudoku_questions_opsd() if tt_is_opsd else get_sudoku_questions()
         # Small data for quick test
         reward_functions = [
             sudoku_reward_func,
         ]
 
     elif grpo_config.dataset == "mbpp":
-        # Use MBPP's own training set (task_id 511-974)
-        # dataset = get_mbpp_questions()
-        # code_format = get_code_format_reward(language="python")
-        # reward_functions = [code_format, code_reward]
-
-        # Use KodCode as training set (larger), MBPP for evaluation
+        # Train on KodCode (larger); evaluate on MBPP benchmark.
         dataset = get_kodcode_light_rl_10k("train")
         code_format = get_code_format_reward(language="python")
         reward_functions = [code_format, code_reward]
@@ -350,11 +391,133 @@ def main(grpo_config, model_config):
     # Split training set
     if grpo_config.dataset in ["countdown", "sudoku"]:
         train_set = dataset.select(range(0, len(dataset) - 500))
-    elif grpo_config.dataset == "mbpp":
-        # MBPP default training set: task_id 511-974 (indices 500-973 in 0-indexed)
-        train_set = dataset.select(range(500, 974))
     else:
         train_set = dataset
+
+    # ------------------------------------------------------------------
+    # Block-GRPO / Block-Memory / OPSD: multi-domain training (equal mixing).
+    # ------------------------------------------------------------------
+    tt_block = str(getattr(grpo_config, "trainer_type", "") or "").lower()
+    opsd_doms_raw = getattr(grpo_config, "opsd_domains", None)
+    gdsd_doms_raw = getattr(grpo_config, "gdsd_domains", None)
+    _block_multi = (
+        bool(getattr(grpo_config, "use_block_grpo", False))
+        or bool(getattr(grpo_config, "use_block_memory", False))
+        or tt_block.startswith("block_grpo_")
+        or tt_block.startswith("block_memory_")
+        or (tt_block in ("opsd", "b1_opsd") and opsd_doms_raw)
+        or (tt_block in ("gdsd", "b1_gdsd") and gdsd_doms_raw)
+    )
+    if _block_multi:
+        doms_raw = (
+            getattr(grpo_config, "block_grpo_domains", None)
+            or getattr(grpo_config, "block_memory_domains", None)
+            or opsd_doms_raw
+            or gdsd_doms_raw
+        )
+        single_dom = getattr(grpo_config, "block_grpo_single_domain", None)
+        if single_dom:
+            domain_names = [str(single_dom).strip()]
+        elif doms_raw:
+            domain_names = [d.strip() for d in str(doms_raw).split(",") if d.strip()]
+        else:
+            domain_names = []
+
+        tt_l = str(getattr(grpo_config, "trainer_type", "") or "").lower()
+        if tt_l.startswith("block_memory_"):
+            base_algo = tt_l.replace("block_memory_", "", 1).strip()
+            set_trainer_type(base_algo)
+
+        eval_only_train_aliases = {"humaneval"}
+        bad_train = [d for d in domain_names if d in eval_only_train_aliases]
+        if bad_train and is_main_process():
+            print(
+                f"[Block-GRPO] WARNING: training domain(s) {bad_train} use proxy train data "
+                f"(not the benchmark train split). Prefer adding them to "
+                f"--block_grpo_eval_domains only."
+            )
+
+        if len(domain_names) > 1:
+            unknown = [d for d in domain_names if d not in DOMAIN_REWARD_MAP]
+            if unknown:
+                raise ValueError(
+                    f"[Block] Unknown domain(s) in block domain list: {unknown}. "
+                    f"Available: {list(DOMAIN_REWARD_MAP.keys())}"
+                )
+            if is_main_process():
+                print(f"[Block] Multi-domain training enabled: domains={domain_names}")
+            if "opsd" in tt_l:
+                # OPSD variants (opsd / b1_opsd / block_grpo_opsd / block_memory_opsd):
+                # d-OPSD domains use aligned loaders; others keep DOMAIN_TRAIN_LOADER.
+                opsd_loader_map = build_opsd_loader_map(
+                    DOMAIN_TRAIN_LOADER,
+                    add_ref=bool(getattr(grpo_config, "opsd_add_ref", False)),
+                )
+                balance = bool(
+                    getattr(grpo_config, "opsd_balance_domains", True)
+                    if opsd_doms_raw
+                    else getattr(grpo_config, "block_grpo_balance_domains", True)
+                )
+                train_set = create_multi_domain_dataset(
+                    domain_names,
+                    seed=grpo_config.seed,
+                    balance_domains=balance,
+                    loader_map=opsd_loader_map,
+                )
+            else:
+                train_set = create_multi_domain_dataset(
+                    domain_names,
+                    seed=grpo_config.seed,
+                    balance_domains=bool(
+                        getattr(grpo_config, "block_grpo_balance_domains", True)
+                        if not opsd_doms_raw
+                        else getattr(grpo_config, "opsd_balance_domains", True)
+                    ),
+                )
+            active_reward_map = {d: DOMAIN_REWARD_MAP[d] for d in domain_names}
+            unified_reward_func = create_multi_domain_reward_func(active_reward_map)
+            reward_functions = [unified_reward_func]
+        elif len(domain_names) == 1:
+            dom0 = domain_names[0]
+            if dom0 not in DOMAIN_REWARD_MAP:
+                raise ValueError(
+                    f"[Block] Unknown single domain {dom0!r}. "
+                    f"Available: {list(DOMAIN_REWARD_MAP.keys())}"
+                )
+            if dom0 not in DOMAIN_TRAIN_LOADER:
+                raise ValueError(
+                    f"[Block] No train loader for domain {dom0!r}. "
+                    f"Available: {list(DOMAIN_TRAIN_LOADER.keys())}"
+                )
+            if grpo_config.dataset != dom0 and is_main_process():
+                print(
+                    f"[Block] Single-domain training: using domain={dom0} "
+                    f"(overriding --dataset={grpo_config.dataset} for train/eval routing)"
+                )
+            grpo_config.dataset = dom0
+            if "opsd" in tt_l:
+                opsd_loader_map = build_opsd_loader_map(
+                    DOMAIN_TRAIN_LOADER,
+                    add_ref=bool(getattr(grpo_config, "opsd_add_ref", False)),
+                )
+                train_set = create_multi_domain_dataset(
+                    [dom0],
+                    seed=grpo_config.seed,
+                    balance_domains=False,
+                    loader_map=opsd_loader_map,
+                )
+            else:
+                train_set = create_multi_domain_dataset(
+                    [dom0],
+                    seed=grpo_config.seed,
+                    balance_domains=False,
+                )
+            unified_reward_func = create_multi_domain_reward_func(
+                {dom0: DOMAIN_REWARD_MAP[dom0]}
+            )
+            reward_functions = [unified_reward_func]
+            if is_main_process():
+                print(f"[Block] Single-domain training: {dom0} ({len(train_set)} samples)")
 
     # Set up device
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -402,13 +565,17 @@ def main(grpo_config, model_config):
     # the rest of the pipeline unchanged for all other models.
     from transformers import AutoConfig, PretrainedConfig
 
-    # Pin specific model repos to known-good revisions to avoid accidental
-    # Update at 2026.4 to maintain the stable commit of LLaDA2-MoE and LLaDA2.0-mini.
-    _PINNED_REVISIONS = {
-        "inclusionAI/LLaDA2.1-mini": "bbb5715c881500b34234071e68dbf38c3d657c4e",
-        "inclusionAI/LLaDA2.0-mini": "d23215abc5f5675daf171f6739d0386eab53f712",
-    }
-    _revision = _PINNED_REVISIONS.get(grpo_config.model_path)
+    from rl.hub_revisions import get_hub_revision, revision_from_model_config
+
+    _revision = get_hub_revision(
+        grpo_config.model_path,
+        override=revision_from_model_config(model_config),
+    )
+    if is_main_process() and _revision:
+        print(
+            f"[Hub] model_path={grpo_config.model_path} revision={_revision} "
+            f"(pinned; set HF_HUB_OFFLINE=1 to skip online Hub checks)"
+        )
 
     try:
         _cfg = AutoConfig.from_pretrained(
@@ -491,6 +658,49 @@ def main(grpo_config, model_config):
     print(
         f"Using mask_id: {grpo_config.mask_id} (model_type={getattr(model.config, 'model_type', 'unknown')})"
     )
+
+    if str(getattr(grpo_config, "trainer_type", "") or "").lower().startswith("block_grpo_"):
+        from rl.trainers.block_grpo_utils import (
+            align_max_completion_length,
+            build_candidate_token_seqs,
+            max_prefix_tokens_from_seqs,
+            parse_candidate_str,
+            warn_if_candidates_not_single_token,
+        )
+
+        _bg_cands = parse_candidate_str(
+            getattr(grpo_config, "block_grpo_block_size_candidates", "1,4,8,16,32,64")
+        )
+        _enc = warn_if_candidates_not_single_token(
+            tokenizer, _bg_cands, main_process=is_main_process()
+        )
+        if not _enc:
+            raise ValueError(
+                "[Block-GRPO] No block-size candidates encode as exact decimal strings "
+                "for this tokenizer. Adjust --block_grpo_block_size_candidates."
+            )
+        grpo_config.block_grpo_block_size_candidates = ",".join(str(x) for x in _enc)
+        apply_block_grpo_prompt_suffixes(_enc)
+        _seq_map = build_candidate_token_seqs(tokenizer, _enc)
+        _max_prefix = max_prefix_tokens_from_seqs(_seq_map)
+
+        old_mc = int(grpo_config.max_completion_length)
+        new_mc = align_max_completion_length(
+            old_mc, _enc, max_prefix_tokens=_max_prefix
+        )
+        if new_mc != old_mc and is_main_process():
+            print(
+                f"[Block-GRPO] Re-aligned max_completion_length {old_mc} -> {new_mc} "
+                f"after tokenizer candidate filter {_enc}"
+            )
+        grpo_config.max_completion_length = new_mc
+        from rl.trainers.block_grpo_utils import refresh_block_grpo_prompts_in_dataset
+
+        train_set = refresh_block_grpo_prompts_in_dataset(train_set, _enc)
+        if is_main_process():
+            print(
+                f"[Block-GRPO] Refreshed train-set prompts with encodable candidates {_enc}"
+            )
 
     # Patch for Dream model: add prepare_inputs_for_generation if missing (required by PEFT)
     if not hasattr(model, "prepare_inputs_for_generation"):
@@ -666,14 +876,14 @@ def main(grpo_config, model_config):
         _inner = getattr(model, "model", model)
         _inner_cls = _inner.__class__
         _orig_inner_fwd = _inner_cls.forward
-        _sdar_bl = getattr(grpo_config, "block_length", 32)
+        _sdar_bl = _training_attn_block_length(grpo_config)
 
         @functools.wraps(_orig_inner_fwd)
         def _sdar_inner_forward(self, input_ids=None, attention_mask=None, **kwargs):
             if attention_mask is None and input_ids is not None:
                 batch_size, seq_len = input_ids.shape[:2]
                 device = input_ids.device
-                bl = _sdar_bl
+                bl = int(getattr(self, "_sdar_eval_block_length", _sdar_bl))
                 num_blocks = (seq_len + bl - 1) // bl
                 bm = torch.tril(torch.ones(num_blocks, num_blocks, device=device))
                 attention_mask = (
@@ -687,8 +897,12 @@ def main(grpo_config, model_config):
                 self, input_ids=input_ids, attention_mask=attention_mask, **kwargs
             )
 
+        _inner._sdar_eval_block_length = int(_sdar_bl)
         _inner_cls.forward = _sdar_inner_forward
-        print(f"Patched SDAR inner model with block-causal attention (block_length={_sdar_bl})")
+        print(
+            f"Patched SDAR inner model with block-causal attention "
+            f"(default block_length={_sdar_bl}; dynamic via set_sdar_eval_block_length)"
+        )
 
         # Disable fuse_cross_entropy: when True the model returns logits=None
         # during training mode, but the RL trainer needs logits for generation.
@@ -698,69 +912,17 @@ def main(grpo_config, model_config):
                 "Disabled fuse_cross_entropy for SDAR (RL trainer needs logits during generation)"
             )
 
-    # ---------------------------------------------------------------------------
-    # Patch for LLaDA2-MoE models: the inner LLaDA2MoeModel.forward crashes
-    # when attention_mask is None (which happens during diffusion generation).
-    # LLaDA2-MoE uses block-causal attention: tokens in block i attend to
-    # blocks 0..i but NOT future blocks. The official generate code creates
-    # this mask explicitly; we replicate it here when attention_mask is None.
-    # ---------------------------------------------------------------------------
+    # LLaDA2-MoE: block-causal attention when attention_mask is None.
+    # Use shared patch so set_llada2_eval_block_length() tracks phase-1/phase-2 sizes.
     if getattr(model.config, "model_type", "") == "llada2_moe":
-        import functools
+        from rl.llada2_compat import patch_llada2_block_causal_attention
 
-        _llada2_block_length = getattr(grpo_config, "block_length", 32)
-
-        _inner = getattr(model, "model", model)
-        _inner_cls = _inner.__class__
-        _orig_inner_fwd = _inner_cls.forward
-
-        @functools.wraps(_orig_inner_fwd)
-        def _llada2_inner_forward(
-            self, input_ids=None, attention_mask=None, inputs_embeds=None, **kwargs
-        ):
-            if attention_mask is None:
-                if input_ids is not None:
-                    bs, sl = input_ids.shape[:2]
-                    dev = input_ids.device
-                elif inputs_embeds is not None:
-                    bs, sl = inputs_embeds.shape[:2]
-                    dev = inputs_embeds.device
-                else:
-                    return _orig_inner_fwd(
-                        self,
-                        input_ids=input_ids,
-                        attention_mask=attention_mask,
-                        inputs_embeds=inputs_embeds,
-                        **kwargs,
-                    )
-                # Build block-causal mask matching the official LLaDA2 generate:
-                #   block_mask = tril(ones(n_blocks, n_blocks))
-                #   expanded  = repeat_interleave → (1,1,sl,sl) → .log() → bfloat16
-                # Result: 0 where attend, -inf where masked.
-                bl = _llada2_block_length
-                n_blocks = (sl + bl - 1) // bl
-                block_mask = torch.tril(torch.ones(n_blocks, n_blocks, device=dev))
-                attention_mask = (
-                    block_mask.repeat_interleave(bl, dim=0)[:sl, :]
-                    .repeat_interleave(bl, dim=1)[:, :sl]
-                    .unsqueeze(0)
-                    .unsqueeze(0)
-                    .log()
-                    .to(torch.bfloat16)
-                    .expand(bs, -1, -1, -1)
-                )
-            return _orig_inner_fwd(
-                self,
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                inputs_embeds=inputs_embeds,
-                **kwargs,
-            )
-
-        _inner_cls.forward = _llada2_inner_forward
+        _llada2_block_length = _training_attn_block_length(grpo_config)
+        patch_llada2_block_causal_attention(model, _llada2_block_length)
         print(
             f"Patched LLaDA2-MoE inner model with block-causal attention "
-            f"(block_length={_llada2_block_length})"
+            f"(default block_length={_llada2_block_length}; "
+            f"dynamic via set_llada2_eval_block_length)"
         )
 
     # if grpo_config.trainer_type == "b1_wll":
@@ -794,12 +956,14 @@ def main(grpo_config, model_config):
     #             f"Could not add special token {token_str} due to {e}; falling back to mask_id={block_id}"
     #         )
 
-    val_dataset = DATASET_MAP[grpo_config.dataset](
-        tokenizer,
-        subsample=SUB_SAMPLE_MAP[grpo_config.dataset],
-        num_examples=0,
-        add_reasoning=True,  # prefill for all models
+    _eval_kwargs = build_eval_dataset_kwargs(
+        grpo_config.dataset,
+        seed=grpo_config.seed,
+        for_training=True,
+        trainer_type=grpo_config.trainer_type,
     )
+
+    val_dataset = DATASET_MAP[grpo_config.dataset](tokenizer, **_eval_kwargs)
 
     # Configure LoRA for parameter-efficient fine-tuning
     peft_config = LoraConfig(
@@ -848,7 +1012,262 @@ def main(grpo_config, model_config):
         print("Trainer type is: ", grpo_config.trainer_type)
 
     # Initialize and run trainer
-    if grpo_config.trainer_type == "wd1" or grpo_config.trainer_type == "b1_wll":
+    tt = str(getattr(grpo_config, "trainer_type", "") or "").lower()
+
+    # ------------------------------------------------------------------
+    # Block-GRPO: dLLM predicts block size (1-token prefix + body generation)
+    # trainer_type: block_grpo_<base_algo>
+    # ------------------------------------------------------------------
+    if tt.startswith("block_grpo_"):
+        base_algo = tt.replace("block_grpo_", "", 1).strip()
+        grpo_config.use_block_grpo = True
+        set_trainer_type("block_grpo")
+
+        if base_algo in ("just_grpo", "b1_just_grpo") and getattr(grpo_config, "beta", 0.0) != 0.0:
+            raise ValueError(
+                "block_grpo_just_grpo requires beta=0 (no KL / reference policy). "
+                "Pass --beta 0 or set beta: 0 in rl/train.yaml."
+            )
+
+        BlockGRPOTrainerClass = get_block_grpo_trainer(base_algo)
+        _bg_cands = getattr(grpo_config, "block_grpo_block_size_candidates", "1,4,8,16,32,64")
+
+        eval_doms_raw = getattr(grpo_config, "block_grpo_eval_domains", None)
+        single_eval_dom = getattr(grpo_config, "block_grpo_single_domain", None)
+        if not eval_doms_raw:
+            if single_eval_dom:
+                eval_doms_raw = str(single_eval_dom)
+            else:
+                train_doms_raw = getattr(grpo_config, "block_grpo_domains", None)
+                if train_doms_raw and len(
+                    [d for d in str(train_doms_raw).split(",") if d.strip()]
+                ) > 1:
+                    eval_doms_raw = train_doms_raw
+        if eval_doms_raw:
+            block_grpo_eval_domains = [
+                d.strip() for d in str(eval_doms_raw).split(",") if d.strip()
+            ]
+        else:
+            block_grpo_eval_domains = [grpo_config.dataset]
+
+        from rl.trainers.block_grpo_utils import (
+            block_grpo_eval_dataset_kwargs,
+            build_candidate_token_seqs,
+            estimate_max_prefix_tokens,
+            filter_block_candidates,
+            filter_well_encoded_candidates,
+            max_prefix_tokens_from_seqs,
+            parse_candidate_str as _bg_parse_cands,
+        )
+
+        _bg_raw = _bg_parse_cands(_bg_cands)
+        _max_prefix = estimate_max_prefix_tokens(_bg_raw)
+        _body_len = max(1, int(grpo_config.max_completion_length) - _max_prefix)
+        _bg_enc_list = filter_well_encoded_candidates(
+            tokenizer,
+            filter_block_candidates(_bg_raw, _body_len),
+        ) or _bg_raw
+        _seq_map = build_candidate_token_seqs(tokenizer, _bg_enc_list)
+        if _seq_map:
+            _max_prefix = max_prefix_tokens_from_seqs(_seq_map)
+            _body_len = max(1, int(grpo_config.max_completion_length) - _max_prefix)
+        block_grpo_eval_callbacks = []
+        for ed in block_grpo_eval_domains:
+            if ed not in DATASET_MAP:
+                if is_main_process():
+                    print(f"[Block-GRPO] Skip eval domain (no DATASET_MAP): {ed!r}")
+                continue
+            _ed_kw = build_eval_dataset_kwargs(
+                ed,
+                seed=grpo_config.seed,
+                for_training=True,
+                trainer_type=grpo_config.trainer_type,
+            )
+            _ed_kw.update(block_grpo_eval_dataset_kwargs(ed, _bg_enc_list))
+            ed_val = DATASET_MAP[ed](tokenizer, **_ed_kw)
+            block_grpo_eval_callbacks.append(
+                block_grpo_per_domain_eval_callback(
+                    ed,
+                    eval_dataset=ed_val,
+                    tokenizer=tokenizer,
+                    gen_length=grpo_config.max_completion_length,
+                    temperature=0.0,
+                    steps=grpo_config.diffusion_steps,
+                    fallback_block_length=grpo_config.block_length,
+                    infer_fallback_block_size=getattr(
+                        grpo_config, "block_grpo_infer_fallback_block_size", 8
+                    ),
+                    batch_size=grpo_config.per_device_eval_batch_size,
+                    block_size_candidates=grpo_config.block_grpo_block_size_candidates,
+                )
+            )
+        if block_grpo_eval_callbacks:
+            val_dataset = block_grpo_eval_callbacks[0].eval_dataset
+            if is_main_process():
+                print(f"[Block-GRPO] Eval domains: {block_grpo_eval_domains}")
+        else:
+            _ed_kw = build_eval_dataset_kwargs(
+                grpo_config.dataset,
+                seed=grpo_config.seed,
+                for_training=True,
+                trainer_type=grpo_config.trainer_type,
+            )
+            _ed_kw.update(block_grpo_eval_dataset_kwargs(grpo_config.dataset, _bg_enc_list))
+            val_dataset = DATASET_MAP[grpo_config.dataset](tokenizer, **_ed_kw)
+            block_grpo_eval_callbacks = [
+                BlockGRPOPredictEvalCallback(
+                    val_dataset,
+                    tokenizer=tokenizer,
+                    gen_length=grpo_config.max_completion_length,
+                    temperature=0.0,
+                    steps=grpo_config.diffusion_steps,
+                    fallback_block_length=grpo_config.block_length,
+                    infer_fallback_block_size=getattr(
+                        grpo_config, "block_grpo_infer_fallback_block_size", 8
+                    ),
+                    batch_size=grpo_config.per_device_eval_batch_size,
+                    block_size_candidates=grpo_config.block_grpo_block_size_candidates,
+                )
+            ]
+
+        trainer = BlockGRPOTrainerClass(
+            args=grpo_config,
+            model=model,
+            processing_class=tokenizer,
+            peft_config=peft_config,
+            reward_funcs=reward_functions,
+            train_dataset=train_set,
+            eval_dataset=val_dataset,
+            callbacks=block_grpo_eval_callbacks,
+        )
+
+    # ------------------------------------------------------------------
+    # Block-Memory: external learnable memory bank (former Block-GRPO)
+    # trainer_type: block_memory_<base_algo>
+    # ------------------------------------------------------------------
+    elif tt.startswith("block_memory_"):
+        base_algo = tt.replace("block_memory_", "", 1).strip()
+        grpo_config.use_block_memory = True
+        set_trainer_type(base_algo)
+
+        if base_algo in ("just_grpo", "b1_just_grpo") and getattr(grpo_config, "beta", 0.0) != 0.0:
+            raise ValueError(
+                "block_memory_just_grpo requires beta=0 (no KL / reference policy). "
+                "Pass --beta 0 or set beta: 0 in rl/train.yaml."
+            )
+
+        BlockMemoryTrainerClass = get_block_memory_trainer(base_algo)
+
+        eval_doms_raw = getattr(grpo_config, "block_grpo_eval_domains", None)
+        if not eval_doms_raw:
+            train_doms_raw = (
+                getattr(grpo_config, "block_memory_domains", None)
+                or getattr(grpo_config, "block_grpo_domains", None)
+            )
+            if train_doms_raw and len([d for d in str(train_doms_raw).split(",") if d.strip()]) > 1:
+                eval_doms_raw = train_doms_raw
+        if eval_doms_raw:
+            block_memory_eval_domains = [
+                d.strip() for d in str(eval_doms_raw).split(",") if d.strip()
+            ]
+        else:
+            block_memory_eval_domains = [grpo_config.dataset]
+
+        block_memory_eval_callbacks = []
+        for ed in block_memory_eval_domains:
+            if ed not in DATASET_MAP:
+                if is_main_process():
+                    print(f"[Block-Memory] Skip eval domain (no DATASET_MAP): {ed!r}")
+                continue
+            ed_val = DATASET_MAP[ed](
+                tokenizer,
+                **build_eval_dataset_kwargs(
+                    ed,
+                    seed=grpo_config.seed,
+                    for_training=True,
+                    trainer_type=grpo_config.trainer_type,
+                ),
+            )
+            block_memory_eval_callbacks.append(
+                block_memory_per_domain_eval_callback(
+                    ed,
+                    eval_dataset=ed_val,
+                    tokenizer=tokenizer,
+                    gen_length=grpo_config.max_completion_length,
+                    temperature=0.0,
+                    steps=grpo_config.diffusion_steps,
+                    fallback_block_length=grpo_config.block_length,
+                    batch_size=grpo_config.per_device_eval_batch_size,
+                )
+            )
+        if block_memory_eval_callbacks:
+            val_dataset = block_memory_eval_callbacks[0].eval_dataset
+            if is_main_process():
+                print(f"[Block-Memory] Eval domains: {block_memory_eval_domains}")
+        else:
+            val_dataset = DATASET_MAP[grpo_config.dataset](
+                tokenizer,
+                **build_eval_dataset_kwargs(
+                    grpo_config.dataset,
+                    seed=grpo_config.seed,
+                    for_training=True,
+                    trainer_type=grpo_config.trainer_type,
+                ),
+            )
+            block_memory_eval_callbacks = [
+                BlockMemoryAccuracyEvalCallback(
+                    val_dataset,
+                    tokenizer=tokenizer,
+                    gen_length=grpo_config.max_completion_length,
+                    temperature=0.0,
+                    steps=grpo_config.diffusion_steps,
+                    fallback_block_length=grpo_config.block_length,
+                    batch_size=grpo_config.per_device_eval_batch_size,
+                )
+            ]
+
+        from transformers import TrainerCallback
+        import json as _json
+
+        class BlockMemorySaveCallback(TrainerCallback):
+            def __init__(self, trainer_ref):
+                self.trainer_ref = trainer_ref
+
+            def on_save(self, args, state, control, **kwargs):
+                if not is_main_process():
+                    return
+                save_ok = bool(
+                    getattr(args, "block_memory_save_memory", True)
+                    and getattr(args, "block_grpo_save_memory", True)
+                )
+                if not save_ok:
+                    return
+                t = self.trainer_ref
+                if t is None or getattr(t, "block_memory_bank", None) is None:
+                    return
+                ckpt_dir = os.path.join(args.output_dir, f"checkpoint-{state.global_step}")
+                os.makedirs(ckpt_dir, exist_ok=True)
+                payload = t.block_memory_state_dict()
+                if payload is None:
+                    return
+                for root in (ckpt_dir, args.output_dir):
+                    with open(os.path.join(root, "block_memory_bank.json"), "w") as f:
+                        _json.dump(payload, f, indent=2)
+                print(f"[Block-Memory] Saved block_memory_bank.json at step {state.global_step}")
+
+        trainer = BlockMemoryTrainerClass(
+            args=grpo_config,
+            model=model,
+            processing_class=tokenizer,
+            peft_config=peft_config,
+            reward_funcs=reward_functions,
+            train_dataset=train_set,
+            eval_dataset=val_dataset,
+            callbacks=block_memory_eval_callbacks,
+        )
+        trainer.add_callback(BlockMemorySaveCallback(trainer))
+
+    elif grpo_config.trainer_type == "wd1" or grpo_config.trainer_type == "b1_wll":
         # NSR + PSR + d1 objective = wd1's RevGRPO trainer with negative reference samples
         trainer = RevDiffuGRPOTrainer(
             args=grpo_config,
@@ -912,8 +1331,71 @@ def main(grpo_config, model_config):
                 )
             ],
         )
+    elif grpo_config.trainer_type in ("d2", "b1_d2"):
+        trainer = D2GRPOTrainer(
+            args=grpo_config,
+            model=model,
+            processing_class=tokenizer,
+            peft_config=peft_config,
+            reward_funcs=reward_functions,
+            train_dataset=train_set,
+            eval_dataset=val_dataset,
+            callbacks=[
+                AccuracyEvalCallback(
+                    val_dataset,
+                    tokenizer=tokenizer,
+                    gen_length=grpo_config.max_completion_length,
+                    temperature=0.0,
+                    steps=grpo_config.diffusion_steps,
+                    block_length=grpo_config.block_length,
+                    batch_size=grpo_config.per_device_eval_batch_size,
+                )
+            ],
+        )
     elif grpo_config.trainer_type == "stable_drl" or grpo_config.trainer_type == "b1_stable_drl":
         trainer = StableDRLTrainer(
+            args=grpo_config,
+            model=model,
+            processing_class=tokenizer,
+            peft_config=peft_config,
+            reward_funcs=reward_functions,
+            train_dataset=train_set,
+            eval_dataset=val_dataset,
+            callbacks=[
+                AccuracyEvalCallback(
+                    val_dataset,
+                    tokenizer=tokenizer,
+                    gen_length=grpo_config.max_completion_length,
+                    temperature=0.0,
+                    steps=grpo_config.diffusion_steps,
+                    block_length=grpo_config.block_length,
+                    batch_size=grpo_config.per_device_eval_batch_size,
+                )
+            ],
+        )
+    elif grpo_config.trainer_type in ("opsd", "b1_opsd"):
+        trainer = OPSDTrainer(
+            args=grpo_config,
+            model=model,
+            processing_class=tokenizer,
+            peft_config=peft_config,
+            reward_funcs=reward_functions,
+            train_dataset=train_set,
+            eval_dataset=val_dataset,
+            callbacks=[
+                AccuracyEvalCallback(
+                    val_dataset,
+                    tokenizer=tokenizer,
+                    gen_length=grpo_config.max_completion_length,
+                    temperature=0.0,
+                    steps=grpo_config.diffusion_steps,
+                    block_length=grpo_config.block_length,
+                    batch_size=grpo_config.per_device_eval_batch_size,
+                )
+            ],
+        )
+    elif grpo_config.trainer_type in ("gdsd", "b1_gdsd"):
+        trainer = GDSDTrainer(
             args=grpo_config,
             model=model,
             processing_class=tokenizer,
@@ -1018,11 +1500,40 @@ def main(grpo_config, model_config):
                 )
             ],
         )
+    elif grpo_config.trainer_type in ("just_grpo", "b1_just_grpo"):
+        if grpo_config.beta != 0.0:
+            raise ValueError(
+                "just_grpo requires beta=0 (no KL / reference policy). "
+                "Pass --beta 0 or set beta: 0 in rl/train.yaml."
+            )
+        trainer = JustGRPOTrainer(
+            args=grpo_config,
+            model=model,
+            processing_class=tokenizer,
+            peft_config=peft_config,
+            reward_funcs=reward_functions,
+            train_dataset=train_set,
+            eval_dataset=val_dataset,
+            callbacks=[
+                AccuracyEvalCallback(
+                    val_dataset,
+                    tokenizer=tokenizer,
+                    gen_length=grpo_config.max_completion_length,
+                    temperature=0.0,
+                    steps=grpo_config.diffusion_steps,
+                    block_length=grpo_config.block_length,
+                    batch_size=grpo_config.per_device_eval_batch_size,
+                )
+            ],
+        )
     else:
         raise Exception("Not know trainer type")
 
     if is_main_process():
         wandb.init(project=grpo_config.wandb_project, name=grpo_config.run_name)
+        from rl.trainers.wandb_utils import ensure_wandb_step_axis
+
+        ensure_wandb_step_axis()
 
     # # Add FLOPs profiler callback
     # trainer.add_callback(FlopsProfilerCallback())

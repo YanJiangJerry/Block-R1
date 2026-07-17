@@ -22,6 +22,8 @@ class MMLUProDataset(MMLUDataset):
         subsample=-1,
         split="test",
         category="all",
+        block_grpo_protocol_line=None,
+        eval_seed=None,
     ):
         self.category = category
         super().__init__(
@@ -31,6 +33,8 @@ class MMLUProDataset(MMLUDataset):
             system_prompt=system_prompt,
             subsample=subsample,
             split=split,
+            block_grpo_protocol_line=block_grpo_protocol_line,
+            eval_seed=eval_seed,
             subject="all",  # Will be overridden in load_test_dataset
         )
 
@@ -57,9 +61,13 @@ class MMLUProDataset(MMLUDataset):
         category_text = f"Category: {category}\n\n" if category else ""
         prompt_text = f"{category_text}Question: {question}\n\n{formatted_choices}\n\nPlease select the correct answer from A to J."
 
-        messages = [
-            {"role": "user", "content": self.system_prompt + "\n\n" + prompt_text}
-        ]
+        from rl.trainers.block_grpo_utils import append_protocol_to_content
+
+        content = append_protocol_to_content(
+            f"{self.system_prompt}\n\n{prompt_text}",
+            getattr(self, "block_grpo_protocol_line", None),
+        )
+        messages = [{"role": "user", "content": content}]
         user_input = self.tokenizer.apply_chat_template(
             messages, add_generation_prompt=True, tokenize=False
         )

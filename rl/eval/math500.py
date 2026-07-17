@@ -12,8 +12,7 @@ Your reasoning here
 </reasoning>
 <answer>
 \\boxed{...}
-</answer>"
-"""
+</answer>"""
 
 
 # Dynamic generation: end of block marker \\block, avoid starting line with \\block
@@ -21,7 +20,9 @@ Your reasoning here
 # Step 2, ... \\block
 # ...
 # Step n, ... \\block
-MATH500_SYSTEM_PROMPT = """You are a math expert. You will be given a question to solve. You should provide clear, logical reasoning step by step.
+# NOTE: For baseline evaluation we disable \\block prompting by default (use baseline prompt above).
+# Keep the \\block variant here for reference/ablation.
+MATH500_SYSTEM_PROMPT_BLOCK = """You are a math expert. You will be given a question to solve. You should provide clear, logical reasoning step by step.
 Append the tag \\block directly to the end of the last sentence of each reasoning step without starting a new line.
 After reasoning, wrap only the final answer in a \\boxed{} tag. Respond exactly in the following format:
 <reasoning>
@@ -32,8 +33,7 @@ Step n, ... \\block
 </reasoning>
 <answer>
 \\boxed{...}
-</answer>"
-"""
+</answer>"""
 
 
 class MATH500Dataset(GSM8KDataset):
@@ -44,9 +44,17 @@ class MATH500Dataset(GSM8KDataset):
         add_reasoning=True,
         system_prompt=MATH500_SYSTEM_PROMPT,
         subsample=-1,
+        block_grpo_protocol_line=None,
+        eval_seed=None,
     ):
         super().__init__(
-            tokenizer, num_examples, add_reasoning, system_prompt, subsample
+            tokenizer,
+            num_examples,
+            add_reasoning,
+            system_prompt,
+            subsample,
+            block_grpo_protocol_line=block_grpo_protocol_line,
+            eval_seed=eval_seed,
         )
 
     def load_test_dataset(self):

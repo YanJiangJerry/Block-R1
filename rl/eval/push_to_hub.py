@@ -19,7 +19,7 @@ Commented usage examples (from repo root, PYTHONPATH includes project root if ne
 # python -m rl.eval.push_to_hub --model-filter llada-8b --private
 
 # 5) Upload from a custom root path
-# python -m rl.eval.push_to_hub --base-path /home/<YOUR_USERNAME>/<YOUR_WORKDIR>/dLLM-R1/checkpoints
+# python -m rl.eval.push_to_hub --base-path /home/<YOUR_USERNAME>/<YOUR_WORKDIR>/Block-R1/checkpoints
 """
 
 from __future__ import annotations

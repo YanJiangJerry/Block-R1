@@ -137,6 +137,31 @@ def set_llada2_eval_block_length(model, block_length: int) -> None:
         inner_model._llada2_eval_block_length = int(block_length)
 
 
+def is_sdar_model(model) -> bool:
+    """True for SDAR / TraDo-style models (block-causal attention injection)."""
+    m = model
+    if hasattr(m, "module"):
+        m = m.module
+    if hasattr(m, "get_base_model"):
+        try:
+            m = m.get_base_model()
+        except Exception:
+            pass
+    cfg = getattr(m, "config", None)
+    if cfg is None:
+        return False
+    return "sdar" in str(getattr(cfg, "model_type", "") or "").lower()
+
+
+def set_sdar_eval_block_length(model, block_length: int) -> None:
+    """Sync SDAR block-causal mask with the current generation block size."""
+    m = model
+    if hasattr(m, "module"):
+        m = m.module
+    inner = getattr(m, "model", m)
+    inner._sdar_eval_block_length = int(block_length)
+
+
 def _detect_rocm() -> bool:
     """Detect ROCm platform using multiple heuristics."""
     if hasattr(torch.version, "hip") and torch.version.hip is not None:
@@ -331,7 +356,7 @@ def patch_sdar_for_eval(model, block_length: int = 32):
         if attention_mask is None and input_ids is not None:
             batch_size, seq_len = input_ids.shape[:2]
             device = input_ids.device
-            bl = _sdar_block_length
+            bl = int(getattr(self, "_sdar_eval_block_length", _sdar_block_length))
             num_blocks = (seq_len + bl - 1) // bl
             bm = torch.tril(torch.ones(num_blocks, num_blocks, device=device))
             attention_mask = (
@@ -345,8 +370,12 @@ def patch_sdar_for_eval(model, block_length: int = 32):
             self, input_ids=input_ids, attention_mask=attention_mask, **kwargs
         )
 
+    _inner._sdar_eval_block_length = int(_sdar_block_length)
     _inner_cls.forward = _sdar_inner_forward
-    print(f"Patched SDAR inner model with block-causal attention (block_length={_sdar_block_length})")
+    print(
+        f"Patched SDAR inner model with block-causal attention "
+        f"(default block_length={_sdar_block_length}; dynamic via set_sdar_eval_block_length)"
+    )
 
     # --- All platforms: disable fuse_cross_entropy ----------------------------
     if getattr(model.config, "fuse_cross_entropy", False):
@@ -483,6 +512,8 @@ def generate_llada2(
     if mask_id is None:
         mask_id = _get_mask_id(tokenizer=tokenizer, model=model)
 
+    set_llada2_eval_block_length(model, int(block_length))
+
     batch_size, prompt_length = prompt.shape
     device = prompt.device
 
@@ -562,3 +593,107 @@ def generate_llada2(
                     x[j, select_index] = x0[j, select_index]
 
     return x
+
+
+@torch.no_grad()
+def generate_llada2_with_trajectory(
+    model,
+    prompt,
+    tokenizer=None,
+    steps=128,
+    gen_length=256,
+    block_length=32,
+    temperature=0.0,
+    cfg_scale=0.0,
+    remasking="low_confidence",
+    mask_id=None,
+    eos_token_id=None,
+):
+    """LLaDA2-MoE generation with denoising trajectory for OPSD training."""
+    from rl.trainers.train_utils import get_mask_id as _get_mask_id
+
+    if mask_id is None:
+        mask_id = _get_mask_id(tokenizer=tokenizer, model=model)
+    if eos_token_id is None and tokenizer is not None and tokenizer.eos_token_id is not None:
+        eos_token_id = int(tokenizer.eos_token_id)
+    if eos_token_id is None:
+        eos_token_id = 156892  # LLaDA2-mini default fallback
+
+    set_llada2_eval_block_length(model, int(block_length))
+
+    batch_size, prompt_length = prompt.shape
+    device = prompt.device
+
+    x = torch.full(
+        (batch_size, prompt_length + gen_length),
+        mask_id,
+        dtype=torch.long,
+        device=device,
+    )
+    x[:, :prompt_length] = prompt.clone()
+    prompt_index = x != mask_id
+
+    from rl.trainers.train_utils import is_llada2_mini, prefill_answer_structure
+
+    if is_llada2_mini(model) and tokenizer is not None:
+        x = prefill_answer_structure(x, tokenizer, prompt_length, gen_length, mask_id)
+
+    assert gen_length % block_length == 0
+    num_blocks = gen_length // block_length
+    steps_per_block = max(1, steps // num_blocks)
+    trajectory: list = []
+
+    for num_block in range(num_blocks):
+        start_idx = prompt_length + num_block * block_length
+        end_idx = prompt_length + (num_block + 1) * block_length
+        block_mask_index = x[:, start_idx:end_idx] == mask_id
+        num_transfer_tokens = _get_num_transfer_tokens(block_mask_index, steps_per_block)
+
+        for i in range(steps_per_block):
+            mask_index = x == mask_id
+            current_seq = x[0]
+            eos_positions = (current_seq == eos_token_id).nonzero(as_tuple=True)[0]
+            if eos_positions.numel() == 0:
+                should_append = True
+            else:
+                first_eos_pos = eos_positions[0].item()
+                should_append = bool((current_seq[:first_eos_pos] == mask_id).any().item())
+            if num_block == num_blocks - 1:
+                should_append = False
+            if should_append:
+                trajectory.append(x.clone())
+
+            if cfg_scale > 0.0:
+                un_x = x.clone()
+                un_x[prompt_index] = mask_id
+                x_ = torch.cat([x, un_x], dim=0)
+                logits = model(x_).logits
+                logits, un_logits = torch.chunk(logits, 2, dim=0)
+                logits = un_logits + (cfg_scale + 1) * (logits - un_logits)
+            else:
+                logits = model(x).logits
+
+            logits_with_noise = _add_gumbel_noise(logits, temperature=temperature)
+            x0 = torch.argmax(logits_with_noise, dim=-1)
+
+            if remasking == "low_confidence":
+                p = F.softmax(logits, dim=-1)
+                x0_p = torch.gather(p, dim=-1, index=x0.unsqueeze(-1)).squeeze(-1)
+            elif remasking == "random":
+                x0_p = torch.rand(x0.shape, device=device)
+            else:
+                raise NotImplementedError(remasking)
+
+            x0_p[:, end_idx:] = -np.inf
+            x0 = torch.where(mask_index, x0, x)
+            confidence = torch.where(
+                mask_index, x0_p, torch.tensor(-np.inf, device=device)
+            )
+
+            for j in range(confidence.shape[0]):
+                num_tokens = num_transfer_tokens[j, i].item()
+                if num_tokens > 0:
+                    _, select_index = torch.topk(confidence[j], k=num_tokens)
+                    x[j, select_index] = x0[j, select_index]
+
+    return x, trajectory

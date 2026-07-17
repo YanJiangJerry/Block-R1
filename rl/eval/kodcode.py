@@ -21,9 +21,17 @@ class KodCodeDataset(GSM8KDataset):
         add_reasoning=True,
         system_prompt=KODCODE_SYSTEM_PROMPT,
         subsample=256,
+        block_grpo_protocol_line=None,
+        eval_seed=None,
     ):
         super().__init__(
-            tokenizer, num_examples, add_reasoning, system_prompt, subsample
+            tokenizer,
+            num_examples,
+            add_reasoning,
+            system_prompt,
+            subsample,
+            block_grpo_protocol_line=block_grpo_protocol_line,
+            eval_seed=eval_seed,
         )
 
     def load_test_dataset(self):
@@ -61,6 +69,11 @@ class KodCodeDataset(GSM8KDataset):
         content = prompt + "\n\n" + str_pass_test
         if getattr(self, "system_prompt", None):
             content = str(self.system_prompt) + "\n\n" + content
+        from rl.trainers.block_grpo_utils import append_protocol_to_content
+
+        content = append_protocol_to_content(
+            content, getattr(self, "block_grpo_protocol_line", None)
+        )
         messages = [{"role": "user", "content": content}]
         user_input = self.tokenizer.apply_chat_template(
             messages, add_generation_prompt=True, tokenize=False
@@ -86,13 +99,14 @@ class KodCodeDataset(GSM8KDataset):
         question = f"You are an expert Python programmer, and here is your task {text}\n\nFunction signature: {func_name_pars}"
 
         prompt = self.create_prompt(question, test_list)
-        return prompt, question, code, test_list
+        return prompt, question, code, test_list, func_name_pars
 
     def collate_fn(self, batch):
         prompts = [item[0] for item in batch]
         questions = [item[1] for item in batch]
         answers = [item[2] for item in batch]
         test_list = [item[3] for item in batch]
+        func_name_pars = [item[4] for item in batch]
         input_ids = self.tokenizer(
             prompts, padding_side="left", return_tensors="pt", padding="longest"
         ).input_ids
@@ -102,4 +116,5 @@ class KodCodeDataset(GSM8KDataset):
             "answers": answers,
             "prompts": prompts,
             "test_list": test_list,
+            "func_name_pars": func_name_pars,
         }

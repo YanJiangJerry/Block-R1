@@ -43,6 +43,7 @@ import torch
 import torch.nn.functional as F
 import torch.distributed as dist
 
+from rl.eval.eval_protocol import build_eval_dataset_kwargs
 from rl.eval.generate import generate
 from rl.trainers.cross_domain_generate import (
     BlockSizeController,
@@ -354,13 +355,6 @@ if __name__ == "__main__":
 
     args.diffusion_steps = args.gen_length // 2
 
-    num_evals = {
-        "gsm8k": -1, "math": -1, "countdown": -1, "mbpp": -1,
-        "humaneval": -1, "sudoku": 256, "kodcode": -1, "mmlu": -1,
-        "mmlu_pro": -1, "hellaswag": -1, "arc_c": -1, "arc_e": -1, "gpqa": -1,
-        "knights_and_knaves": -1,
-    }
-
     # Load R1 controller
     controller = None
     if args.r1_controller_path and os.path.isfile(args.r1_controller_path):
@@ -438,9 +432,12 @@ if __name__ == "__main__":
 
     dataset = DATASET_MAP[args.dataset](
         tokenizer,
-        subsample=num_evals[args.dataset],
-        num_examples=args.few_shot,
-        add_reasoning=True,
+        **build_eval_dataset_kwargs(
+            args.dataset,
+            num_examples=args.few_shot,
+            for_training=False,
+            seed=getattr(args, "seed", 42),
+        ),
     )
 
     dataloader = DataLoader(

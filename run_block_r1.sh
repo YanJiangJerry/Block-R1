@@ -3,6 +3,7 @@ ulimit -c 0
 
 SCRIPTS=(
     "reproduce/stable_drl/block_r1_stable_drl.sh"
+    "reproduce/just_grpo/block_r1_just_grpo.sh"
 )
 
 # The following models are supported:

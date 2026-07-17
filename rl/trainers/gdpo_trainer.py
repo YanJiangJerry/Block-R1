@@ -1,5 +1,9 @@
 """
-This code follows GDPO's implementation
+GDPO trainer for dLLM-RL.
+
+Diffusion GRPO with pluggable completion log-likelihood estimators
+(``logp_estimator``, e.g. MC / Gauss quadrature) instead of a single
+random-mask ELBO estimate.
 """
 
 import torch
@@ -136,25 +140,9 @@ class GDPOTrainer(GRPOTrainer):
             ]
 
     def evaluate(self, eval_dataset=None, ignore_keys=None, metric_key_prefix="eval"):
-        """
-        Skip the normal evaluation and just run the callbacks.
-        This is needed because the eval_callback expects accelerator and model in kwargs.
-        """
-        self._memory_tracker.start()
-        metrics = {}
+        from rl.trainers.eval_callback import dispatch_trainer_eval_callbacks
 
-        # Run callbacks with accelerator and model
-        for callback in self.callback_handler.callbacks:
-            callback.on_evaluate(
-                self.args,
-                self.state,
-                self.control,
-                accelerator=self.accelerator,
-                model=self.model,
-            )
-
-        self._memory_tracker.stop_and_update_metrics(metrics)
-        return metrics
+        return dispatch_trainer_eval_callbacks(self)
 
     @profiling_decorator
     def compute_loss(
@@ -644,6 +632,10 @@ class GDPOTrainer(GRPOTrainer):
         entropy_rewards_tensor = gather(entropy_rewards_tensor)
         if "b1_gdpo" in str(self.args.trainer_type):
             rewards += entropy_rewards_tensor.to(rewards.device)
+
+        adjust = getattr(self, "_maybe_adjust_rollout_rewards", None)
+        if adjust is not None:
+            rewards = adjust(rewards, device)
 
         advantages, std_grouped_rewards, zero_std_ratio = (
             grpo_group_normalized_advantages(rewards, self.num_generations)

@@ -1,5 +1,8 @@
 """
-StableDRL trainer: SPG bound + ELBO/EUBO mix + optional SNIS (dLLM-DRL / StableDRL)
+StableDRL trainer for dLLM-RL.
+
+Sequence-level policy gradients with SPG bounds, ELBO/EUBO likelihood mixing,
+and optional SNIS weighting (see ``stable_drl_svpo`` for the numeric core).
 """
 
 from __future__ import annotations
@@ -20,7 +23,12 @@ from trl.models import unwrap_model_for_generation
 from trl.trainer.utils import print_prompt_completions_sample
 
 from rl.trainers.diffu_grpo_trainer import DiffuGRPOTrainer
-from rl.llada2_compat import is_llada2_moe, set_llada2_eval_block_length
+from rl.llada2_compat import (
+    is_llada2_moe,
+    is_sdar_model,
+    set_llada2_eval_block_length,
+    set_sdar_eval_block_length,
+)
 from rl.trainers.stable_drl_svpo import (
     SPGConfig,
     anti_short_boxed_reward,
@@ -146,6 +154,8 @@ class StableDRLTrainer(DiffuGRPOTrainer):
             try:
                 if is_llada2_moe(unwrapped_model):
                     set_llada2_eval_block_length(unwrapped_model, bl_int)
+                elif is_sdar_model(unwrapped_model):
+                    set_sdar_eval_block_length(unwrapped_model, bl_int)
             except Exception:
                 pass
             chunks = []
@@ -195,7 +205,23 @@ class StableDRLTrainer(DiffuGRPOTrainer):
                 if len(ds_block_sizes) != prompt_ids.size(0):
                     ds_block_sizes = None
 
-            if ctrl is not None or ds_block_sizes is not None:
+            custom_rollout = getattr(self, "_custom_rollout_generate", None)
+            if custom_rollout is not None and bool(
+                getattr(self.args, "use_block_grpo", False)
+            ):
+                bs = prompt_ids.size(0)
+                prompt_completion_ids = custom_rollout(
+                    unwrapped_model,
+                    prompt_ids,
+                    prompt_mask,
+                    device,
+                    steps=steps,
+                    temperature=temperature,
+                    cfg_scale=cfg_scale,
+                    use_fp16=use_fp16,
+                )
+                entropy_rewards_tensor = torch.zeros(bs, device=device)
+            elif ctrl is not None or ds_block_sizes is not None:
                 bs = prompt_ids.size(0)
                 if ds_block_sizes is not None:
                     block_sizes = ds_block_sizes
@@ -222,6 +248,10 @@ class StableDRLTrainer(DiffuGRPOTrainer):
                 try:
                     if is_llada2_moe(unwrapped_model):
                         set_llada2_eval_block_length(
+                            unwrapped_model, default_block_length
+                        )
+                    elif is_sdar_model(unwrapped_model):
+                        set_sdar_eval_block_length(
                             unwrapped_model, default_block_length
                         )
                 except Exception:
@@ -298,6 +328,16 @@ class StableDRLTrainer(DiffuGRPOTrainer):
             ref_elbo = ref_elbo.squeeze(0).detach()
         self.model.train()
 
+        # Dream tokenizer can fail decode when sampled token ids exceed tokenizer vocab.
+        # Clamp invalid ids to eos/pad so training does not crash mid-run.
+        tok_vocab = getattr(self.processing_class, "vocab_size", None)
+        if tok_vocab is not None:
+            invalid = (completion_ids < 0) | (completion_ids >= int(tok_vocab))
+            if invalid.any():
+                replacement_id = getattr(self.processing_class, "eos_token_id", None)
+                if replacement_id is None:
+                    replacement_id = getattr(self.processing_class, "pad_token_id", 0)
+                completion_ids = completion_ids.masked_fill(invalid, int(replacement_id))
         completions_text = self.processing_class.batch_decode(
             completion_ids, skip_special_tokens=True
         )
@@ -380,6 +420,10 @@ class StableDRLTrainer(DiffuGRPOTrainer):
         rewards = rewards + gather(anti_local.to(device))
         entropy_rewards_tensor = gather(entropy_rewards_tensor)
         rewards = rewards + entropy_rewards_tensor.to(rewards.device)
+
+        adjust = getattr(self, "_maybe_adjust_rollout_rewards", None)
+        if adjust is not None:
+            rewards = adjust(rewards, device)
 
         # dLLM-DRL uses group mean only (generate_and_score_completions_spg); d1/wd1 here use GRPO std norm.
         adv_mode = str(getattr(self.args, "stable_drl_advantage_mode", "center")).lower()
@@ -476,8 +520,14 @@ class StableDRLTrainer(DiffuGRPOTrainer):
                         "completion": completions_to_log,
                         "reward": rewards.tolist(),
                     }
+                    from rl.trainers.wandb_utils import log_wandb
+
                     df = pd.DataFrame(table)
-                    wandb.log({"completions": wandb.Table(dataframe=df)})
+                    log_wandb(
+                        self.state.global_step,
+                        {"completions": wandb.Table(dataframe=df)},
+                    )
+            self.accelerator.wait_for_everyone()
 
         mask_seeds = torch.zeros(self.num_iterations, dtype=torch.long, device=device)
 

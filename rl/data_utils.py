@@ -14,8 +14,6 @@ def extract_hash_answer(text: str) -> str | None:
 
 
 # --- Merged from former math500_utils (math / GSM8K string helpers & rewards) ---
-
-
 def boxed_in_answer(prompts, completions, answer, step=None, **kwargs):
     responses = [completion[0]["content"] for completion in completions]
     rewards = []
@@ -244,13 +242,76 @@ def create_prompts(input_texts, tokenizer, few_shot_prompt=""):
 
 TRAINER_TYPE = "b1_wll"
 
+# GDSD-aligned Sudoku prompt (train / eval / OPSD / ESPO share this; no in-prompt example).
+SUDOKU_BENCHMARK_SYSTEM_PROMPT = """
+Please solve the following 4x4 Sudoku puzzle. The puzzle is provided as a 16-character string reading left-to-right, top-to-bottom, where '0' represents empty cells.
+
+Rules:
+- Fill empty cells with digits 1-4
+- Each row must contain digits 1-4 exactly once
+- Each column must contain digits 1-4 exactly once
+- Each 2x2 box must contain digits 1-4 exactly once
+
+Important: Your solution must be a COMPLETE 16-character string with only the digits 1-4, representing your final solved grid.
+
+Respond in this exact format:
+<reasoning>
+Your step-by-step solving process
+</reasoning>
+<answer>
+[16-character solution string with no spaces or separators]
+</answer>
+"""
+
+# Shared Sudoku train prompt (ESPO / non-b1 / Block-GRPO). b1_* trainers use \\block variant below.
+SUDOKU_ESPO_SYSTEM_PROMPT = SUDOKU_BENCHMARK_SYSTEM_PROMPT
+
+
+def _set_block_grpo_base_prompts() -> None:
+    """Clean prompts for Block-GRPO (no \\block markers; protocol footer appended per example in run_train)."""
+    global SYSTEM_PROMPT, CTD_SYSTEM_PROMPT, SUDOKU_SYSTEM_PROMPT, GSM_SYSTEM_PROMPT, MATH_SYSTEM_PROMPT
+
+    GSM_SYSTEM_PROMPT = MATH_SYSTEM_PROMPT = """You are a math expert. You will be given a question to solve. Solve it step by step.
+Respond in the following format:
+<reasoning>
+Your reasoning here
+</reasoning>
+<answer>
+\\boxed{...}
+</answer>"""
+
+    CTD_SYSTEM_PROMPT = """You are a mathematical expert solving Countdown puzzles.
+
+Rules:
+- Use ONLY the numbers in the input list, each exactly once.
+- Operators: +, -, *, /
+- Put step-by-step work in <reasoning>.
+- Put only the final arithmetic expression in <answer> (no '=', no target number).
+
+Format:
+<reasoning>
+...
+</reasoning>
+<answer>
+expression here
+</answer>"""
+
+    # Sudoku: no \\block (b1-only); block size is line 1 of the completion via Block-GRPO protocol.
+    SUDOKU_SYSTEM_PROMPT = SUDOKU_ESPO_SYSTEM_PROMPT
+
+    SYSTEM_PROMPT = GSM_SYSTEM_PROMPT
+
 
 def set_trainer_type(t):
     global TRAINER_TYPE, SYSTEM_PROMPT, CTD_SYSTEM_PROMPT, SUDOKU_SYSTEM_PROMPT, GSM_SYSTEM_PROMPT, MATH_SYSTEM_PROMPT
     TRAINER_TYPE = t
 
+    is_block_grpo = "block_grpo" in str(TRAINER_TYPE) and "block_memory" not in str(TRAINER_TYPE)
+
+    if is_block_grpo:
+        _set_block_grpo_base_prompts()
     # Baseline prompts do not need \\block for training
-    if "b1" not in TRAINER_TYPE:
+    elif "b1" not in TRAINER_TYPE:
 
         GSM_SYSTEM_PROMPT = (
             MATH_SYSTEM_PROMPT
@@ -266,36 +327,17 @@ def set_trainer_type(t):
         CTD_SYSTEM_PROMPT = (
 "Using only the provided numbers, create an arithmetic expression that evaluates to exactly the provided target number. You may use the operations +, -, *, and / as needed, but each number must be used exactly once. Think step-by-step. After reasoning, provide only your final expression inside \\boxed"
 + "{}"
-+ " tags without including an equals sign or the target number. For example: <answer>a + b * c</answer>"
++ " tags without including an equals sign or the target number. For example: \\boxed{a + b * c}"
 + """Respond in the following format:
 <reasoning>
 Your reasoning here
 </reasoning>
 <answer>
-...
+\\boxed{...}
 </answer>"""
         )
 
-        # Align Sudoku prompt with dLLM-ESPO eval prompt (includes an in-prompt example).
-        SUDOKU_SYSTEM_PROMPT = """
-Please solve the following 4x4 Sudoku puzzle. The puzzle is provided as a 16-character string reading left-to-right, top-to-bottom, where '0' represents empty cells.
-
-**Rules:**
-- Fill empty cells with digits 1-4.
-- Each row must contain digits 1-4 exactly once.
-- Each column must contain digits 1-4 exactly once.
-- Each 2x2 box must contain digits 1-4 exactly once.
-
-**Important:** Your solution must be a COMPLETE 16-character string with only the digits 1-4, representing your final solved grid.
-
-Respond in this exact format:
-<reasoning>
-Your step-by-step solving process
-</reasoning>
-<answer>
-[16-character solution string with no spaces or separators]
-</answer>
-"""
+        SUDOKU_SYSTEM_PROMPT = SUDOKU_ESPO_SYSTEM_PROMPT
 
     ######################################################################
     # Dynamic generation requires end of block marker \\block for training
@@ -371,6 +413,25 @@ Step n, ... \\block
 </answer>
 """
 
+    if "block_grpo" in str(TRAINER_TYPE) and "block_memory" not in str(TRAINER_TYPE):
+        apply_block_grpo_prompt_suffixes([1, 4, 8, 16, 32, 64])
+
+
+def apply_block_grpo_prompt_suffixes(candidates=None):
+    """
+    Block-GRPO only: record the active block-size candidate list.
+
+    Per-example prompts are rewritten in ``run_train`` via
+    ``refresh_block_grpo_prompts_in_dataset`` (task first, protocol footer last).
+    Does not modify shared loaders or other trainer types.
+    """
+    if candidates is None:
+        candidates = [1, 4, 8, 16, 32, 64]
+
+    from rl.trainers.block_grpo_utils import set_active_block_grpo_candidates
+
+    set_active_block_grpo_candidates(candidates)
+
 
 # Initialize with default trainer type
 set_trainer_type("b1_wll")
@@ -399,6 +460,202 @@ def get_gsm8k_questions(split="train") -> Dataset:
                 {"role": "user", "content": f"{GSM_SYSTEM_PROMPT}\n{x['question']}"},
             ],
             "answer": extract_hash_answer(x["answer"]),
+        }
+    )
+
+
+# --- OPSD-only prompts / loaders (match d-OPSD; does not affect other trainers) ---
+OPSD_GSM_SYSTEM_PROMPT = """
+You are a math expert. You will be given a question to solve. Solve it step by step. Wrap the final answer in a \\boxed{}. 
+Respond in the following format:
+<reasoning>
+Your reasoning here
+</reasoning>
+<answer>
+\\boxed{...}
+</answer>
+"""
+
+# d-OPSD Countdown prompt (no \\block markers; boxed final expression).
+OPSD_CTD_SYSTEM_PROMPT = (
+    "Using only the provided numbers, create an arithmetic expression that evaluates to exactly the provided target number. "
+    "You may use the operations +, -, *, and / as needed, but each number must be used exactly once. "
+    "Think step-by-step. After reasoning, provide only your final expression inside \\boxed{} tags without including an equals sign or the target number. "
+    "For example: \\boxed{a + b * c}"
+    + """Respond in the following format:
+<reasoning>
+Your reasoning here
+</reasoning>
+<answer>
+\\boxed{...}
+</answer>"""
+)
+
+# d-OPSD Sudoku prompt (no \\block markers; 16-char solution).
+OPSD_SUDOKU_SYSTEM_PROMPT = SUDOKU_BENCHMARK_SYSTEM_PROMPT
+
+
+def set_opsd_prompts() -> None:
+    """Apply d-OPSD prompts (GSM/MATH/CTD/Sudoku) without changing trainer_type hooks."""
+    global SYSTEM_PROMPT
+    global GSM_SYSTEM_PROMPT
+    global MATH_SYSTEM_PROMPT
+    global CTD_SYSTEM_PROMPT
+    global SUDOKU_SYSTEM_PROMPT
+    GSM_SYSTEM_PROMPT = MATH_SYSTEM_PROMPT = OPSD_GSM_SYSTEM_PROMPT.strip()
+    CTD_SYSTEM_PROMPT = str(OPSD_CTD_SYSTEM_PROMPT).strip()
+    SUDOKU_SYSTEM_PROMPT = OPSD_SUDOKU_SYSTEM_PROMPT.strip()
+    SYSTEM_PROMPT = GSM_SYSTEM_PROMPT
+
+
+def extract_reasoning_gsm8k(generated_text: str) -> str | None:
+    """Extract chain-of-thought from GSM8K official answer (before ####)."""
+    try:
+        match = re.search(r"(.*?)(?:####|###)", generated_text, re.DOTALL)
+        if match:
+            return match.group(1).strip()
+    except Exception:
+        pass
+    return None
+
+
+def get_gsm8k_questions_opsd(split="train", add_ref: bool = False) -> Dataset:
+    """GSM8K loader aligned with d-OPSD (optional teacher_prompt for opsd_add_ref)."""
+    set_opsd_prompts()
+    data = load_dataset("openai/gsm8k", "main")[split]
+    if add_ref:
+        return data.map(
+            lambda x: {
+                "prompt": [
+                    {
+                        "role": "user",
+                        "content": OPSD_GSM_SYSTEM_PROMPT.strip() + "\n\n" + x["question"],
+                    },
+                ],
+                "teacher_prompt": [
+                    {
+                        "role": "user",
+                        "content": OPSD_GSM_SYSTEM_PROMPT.strip()
+                        + "\n\n"
+                        + x["question"]
+                        + "\n\nHere is a reference solution:\n"
+                        + (extract_reasoning_gsm8k(x["answer"]) or "")
+                        + "\n\nAfter understanding the reference solution, please try to solve this problem using your own approach below:",
+                    },
+                ],
+                "answer": extract_hash_answer(x["answer"]),
+            }
+        )
+    return data.map(
+        lambda x: {
+            "prompt": [
+                {
+                    "role": "user",
+                    "content": OPSD_GSM_SYSTEM_PROMPT.strip() + "\n\n" + x["question"],
+                },
+            ],
+            "answer": extract_hash_answer(x["answer"]),
+        }
+    )
+
+
+def get_math_questions_opsd(split="train", add_ref: bool = False) -> Dataset:
+    """Math-500 loader aligned with d-OPSD (optional teacher_prompt for opsd_add_ref)."""
+    set_opsd_prompts()
+    data = load_dataset("ankner/math-500", split=split)  # type: ignore
+    if add_ref:
+        return data.map(
+            lambda x: {  # type: ignore
+                "teacher_prompt": [
+                    {
+                        "role": "user",
+                        "content": OPSD_GSM_SYSTEM_PROMPT.strip()
+                        + "\n\n"
+                        + x["problem"]
+                        + "\n\nHere is a reference solution:\n"
+                        + str(x.get("solution", "") or "")
+                        + "\n\nAfter understanding the reference solution, please try to solve this problem using your own approach below:",
+                    },
+                ],
+                "prompt": [
+                    {
+                        "role": "user",
+                        "content": OPSD_GSM_SYSTEM_PROMPT.strip() + "\n\n" + x["problem"],
+                    },
+                ],
+                "answer": x.get("solution"),
+            }
+        )  # type: ignore
+    return data.map(
+        lambda x: {  # type: ignore
+            "prompt": [
+                {
+                    "role": "user",
+                    "content": OPSD_GSM_SYSTEM_PROMPT.strip() + "\n\n" + x["problem"],
+                },
+            ],
+            "answer": x.get("solution"),
+        }
+    )  # type: ignore
+
+
+def get_countdown_questions_opsd(split="train") -> Dataset:
+    """Countdown loader aligned with d-OPSD prompt (boxed final expression)."""
+    set_opsd_prompts()
+    data = load_dataset("Jiayi-Pan/Countdown-Tasks-3to4", split=split)
+    data = data.filter(lambda x: len(x["nums"]) == 3)
+    return data.map(
+        lambda x: {
+            "prompt": [
+                {
+                    "role": "user",
+                    "content": f"{OPSD_CTD_SYSTEM_PROMPT.strip()}\n\nNumbers: {x['nums']}\nTarget: {x['target']}",
+                },
+            ],
+            "target": x["target"],
+            "numbers": x["nums"],
+        }
+    )
+
+
+def build_opsd_loader_map(base_loader_map, add_ref: bool = False):
+    """
+    Overlay d-OPSD-aligned loaders onto an existing domain loader map.
+
+    Domains not defined in d-OPSD (kodcode, knights, mmlu, guru, …) keep ``base_loader_map``.
+    """
+    merged = dict(base_loader_map)
+    _ar = bool(add_ref)
+
+    merged.update(
+        {
+            "gsm8k": lambda: get_gsm8k_questions_opsd("train", add_ref=_ar),
+            "math": lambda: get_math_questions_opsd("train", add_ref=_ar),
+            "countdown": lambda: get_countdown_questions_opsd("train"),
+            "sudoku": lambda: get_sudoku_questions_opsd(),
+        }
+    )
+    return merged
+
+
+def get_sudoku_questions_opsd() -> Dataset:
+    """Sudoku loader aligned with d-OPSD prompt (16-char solution)."""
+    set_opsd_prompts()
+    cur_path = os.path.dirname(os.path.abspath(__file__))
+    sudoku_file_path = "../dataset/4x4_sudoku_unique_puzzles.csv"
+    sudoku_file_path = os.path.join(cur_path, sudoku_file_path)
+    df = pd.read_csv(sudoku_file_path, dtype={"Puzzle": str, "Solution": str})
+    data = Dataset.from_pandas(df)
+    return data.map(
+        lambda x: {
+            "prompt": [
+                {
+                    "role": "user",
+                    "content": f"{OPSD_SUDOKU_SYSTEM_PROMPT.strip()}\n\nSolve the following Sudoku puzzle: {x['Puzzle']}\n",
+                },
+            ],
+            "puzzle": x["Puzzle"],
+            "solution": x["Solution"],
         }
     )
 
@@ -437,6 +694,13 @@ def get_gsm8k_questions(split="train") -> Dataset:
 #             "numbers": x["nums"],
 #         }
 #     )
+def format_countdown_prompt(nums, target) -> str:
+    return (
+        f"{CTD_SYSTEM_PROMPT}\nThe provided input list is {nums} and the target number is {target}.\n"
+        "Please solve it according to the strict constraints above."
+    )
+
+
 def get_countdown_questions(split="train") -> Dataset:
     data = load_dataset("Jiayi-Pan/Countdown-Tasks-3to4", split=split)
     data = data.filter(lambda x: len(x["nums"]) == 3)
@@ -446,7 +710,7 @@ def get_countdown_questions(split="train") -> Dataset:
             "prompt": [
                 {
                     "role": "user",
-                    "content": f"{CTD_SYSTEM_PROMPT}\nThe provided input list is {x['nums']} and the target number is {x['target']}.\nPlease solve it according to the strict constraints above.",
+                    "content": format_countdown_prompt(x["nums"], x["target"]),
                 },
             ],
             "target": x["target"],
@@ -521,8 +785,7 @@ def get_code_prompt(task, func_name_pars):
     """Generate a prompt for code completion tasks."""
     return f"""{CODE_SYSTEM_PROMPT}
 Function to implement: {task}
-The function name and the parameters is {func_name_pars}
-"""
+The function name and the parameters is {func_name_pars}"""
 
 
 def extract_function_name(s: str) -> str:
@@ -828,6 +1091,28 @@ def _hf_datasets_cache_dir() -> str:
     return os.path.join(hf_home, "datasets")
 
 
+def normalize_dataset_prompt_to_chat(dataset: Dataset) -> Dataset:
+    """
+    Ensure ``prompt`` uses chat-message lists so ``concatenate_datasets`` can align
+    schemas across domains (e.g. knights_and_knaves used plain strings historically).
+    """
+    if "prompt" not in dataset.column_names:
+        return dataset
+    from datasets import Value
+
+    feat = dataset.features.get("prompt")
+    if not isinstance(feat, Value) or feat.dtype != "string":
+        return dataset
+
+    def _to_chat(example):
+        p = example["prompt"]
+        if isinstance(p, str):
+            return {"prompt": [{"role": "user", "content": p}]}
+        return {}
+
+    return dataset.map(_to_chat)
+
+
 def get_knights_and_knaves_questions(split: str = "train") -> Dataset:
     """Load Knights-and-Knaves dataset from K-and-K/knights-and-knaves.
     split: 'train' or 'test'. For train, concatenates all ppl splits (2ppl-8ppl).
@@ -855,9 +1140,7 @@ def get_knights_and_knaves_questions(split: str = "train") -> Dataset:
     def format_question(example):
         content = f"{KNIGHTS_KNAVES_SYSTEM_PROMPT}\n\n{example['quiz']}"
         return {
-            # Keep prompt as plain string to avoid HF `datasets` feature incompatibilities
-            # across versions (some versions serialize this as Feature type "List").
-            "prompt": content,
+            "prompt": [{"role": "user", "content": content}],
             "answer": example["solution_text_format"],
         }
 
@@ -865,7 +1148,7 @@ def get_knights_and_knaves_questions(split: str = "train") -> Dataset:
     cache_dir = os.path.join(_hf_datasets_cache_dir(), "dLLM-R1_map_cache")
     os.makedirs(cache_dir, exist_ok=True)
     # Version the cache filename so older incompatible cached schemas don't break newer runs.
-    map_cache = os.path.join(cache_dir, f"knights_and_knaves_{split}_prompt_answer.v2.arrow")
+    map_cache = os.path.join(cache_dir, f"knights_and_knaves_{split}_prompt_answer.v3.arrow")
 
     keep_mem = os.environ.get("KNIGHTS_KNAVES_MAP_IN_MEMORY", "").strip() in ("1", "true", "yes")
 

@@ -4,7 +4,7 @@
 # block_data.sh — Stage-2 multi-block reward evaluation on TRAIN splits
 # =============================================================================
 # Edit the MANUAL CONFIG section: model name, dataset list, block size list.
-# Output files are written to: dLLM-R1/dataset/multi/<SAFE_MODEL_NAME>/
+# Output files are written to: dataset/multi/<SAFE_MODEL_NAME>/
 # =============================================================================
 
 #SBATCH --job-name=multi_block_eval
@@ -30,8 +30,8 @@ _HF_CACHE="${HF_CACHE_ROOT:-${_REPO_ROOT}/data/cache_hugg}"
 export HF_DATASETS_CACHE="$_HF_CACHE"
 export HF_HOME="$_HF_CACHE"
 export HF_HUB_CACHE="$_HF_CACHE"
-# Repo root first so `rl.*` (e.g. rl.reward_func) resolves to this tree; then dLLM-R1 extras.
-export PYTHONPATH="${_REPO_ROOT}:/home/<YOUR_USERNAME>/<YOUR_WORKDIR>/dLLM-R1${PYTHONPATH:+:${PYTHONPATH}}"
+# Repo root first so `rl.*` (e.g. rl.reward_func) resolves to this tree.
+export PYTHONPATH="${_REPO_ROOT}:${_REPO_ROOT}/rl${PYTHONPATH:+:${PYTHONPATH}}"
 export BASE_DATA="${BASE_DATA:-data}"
 # Same pattern as eval_all.sh: offline Hub/datasets (snapshots under HF_* above).
 export HF_HUB_OFFLINE=1
@@ -150,7 +150,7 @@ done
 # Start to assemble the block-r1 dataset
 set -euo pipefail
 source activate /home/<YOUR_USERNAME>/<YOUR_WORKDIR>/envs/reason
-export PYTHONPATH=/home/<YOUR_USERNAME>/<YOUR_WORKDIR>/dLLM-R1:${PYTHONPATH:-}
+export PYTHONPATH="${_REPO_ROOT}:${_REPO_ROOT}/rl${PYTHONPATH:+:${PYTHONPATH}}"
 
 # ========================= MANUAL CONFIGURATION ==============================
 # A / B: reward comparison is (A - B); we keep examples where A wins at the argmax-(A-B) block.
@@ -160,7 +160,7 @@ MODEL_B="GSAI-ML/LLaDA-8B-Base"
 DATASETS="gsm8k,math,countdown,sudoku,kodcode,knights_and_knaves"
 BLOCK_SIZES="4,8,16,32,64,128"
 
-OUTPUT_DIR="/home/<YOUR_USERNAME>/<YOUR_WORKDIR>/dLLM-R1/dataset/multi"
+OUTPUT_DIR="${OUTPUT_DIR:-${_REPO_ROOT}/dataset/multi}"
 MULTI_TRAIN_SUBDIR="${MULTI_TRAIN_SUBDIR:-block_r1_A_gt_B_multi_train}"
 RESUME="${RESUME:-1}"  # set to 1 to append/skip completed domains
 

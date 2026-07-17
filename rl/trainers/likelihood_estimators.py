@@ -1,5 +1,8 @@
 """
-This code follows GDPO official implementation.
+Completion log-likelihood estimators for GDPO / MDPO.
+
+Implements MC remasking, d1-style ELBO, and Gaussian-quadrature integrators
+(``gauss-k``) used by ``logp_estimator`` at train time.
 """
 
 import abc

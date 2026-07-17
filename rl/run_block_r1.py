@@ -17,7 +17,7 @@ Label columns: ``build_block_r1`` copies full loader rows (``_train_row_to_recor
 
 Usage:
   accelerate launch rl/run_block_r1.py --config rl/train.yaml \\
-    --model_path ... --trainer_type br1_stable_drl --use_r1 true \\
+    --model_path ... --trainer_type block_r1_stable_drl --use_r1 true \\
     --block_r1_train_jsonl path/to/train.jsonl \\
     [--r1_domains gsm8k,math,...]   # optional; default = domains present in JSONL
 """
@@ -102,17 +102,29 @@ def _balance_domains_min_count(train_set, *, seed: int):
     return out, {"balanced": True, "target_per_domain": target, "counts_before": dict(counts)}
 
 
+def _training_attn_block_length(grpo_config) -> int:
+    """Block size used by SDAR/LLaDA2 attention patches during training forwards."""
+    tt = str(getattr(grpo_config, "trainer_type", "") or "").lower()
+    if "just_grpo" in tt:
+        return int(getattr(grpo_config, "just_grpo_rollout_block_length", 1))
+    return int(getattr(grpo_config, "block_length", 32))
+
+
 def main(grpo_config, model_config):
     set_random_seed(grpo_config.seed)
 
     tt_raw = (grpo_config.trainer_type or "").strip()
-    if not tt_raw.startswith("br1_"):
+    if tt_raw.startswith("block_r1_"):
+        r1_tt = "r1_" + tt_raw[len("block_r1_") :]
+    elif tt_raw.startswith("br1_"):
+        # Legacy alias (prefer block_r1_*).
+        r1_tt = "r1_" + tt_raw[len("br1_") :]
+    else:
         raise ValueError(
-            "run_block_r1.py expects --trainer_type br1_* "
-            "(e.g. br1_stable_drl, br1_wd1, br1_d1). "
+            "run_block_r1.py expects --trainer_type block_r1_* "
+            "(e.g. block_r1_stable_drl, block_r1_wd1, block_r1_d1). "
             f"Got {tt_raw!r}."
         )
-    r1_tt = "r1_" + tt_raw[4:]
     grpo_config.trainer_type = r1_tt
 
     if not getattr(grpo_config, "use_r1", False):
@@ -199,7 +211,23 @@ def main(grpo_config, model_config):
     # "\\block" prompting is not required during training. However, keeping trainer_type
     # as r1_b1_* is still useful so eval callbacks can switch to b1 dynamic_generate.
     prompt_algo = base_algo[3:] if base_algo.startswith("b1_") else base_algo
-    set_trainer_type(prompt_algo)
+    # OPSD in-loop eval uses OPSD system prompts; align prompt globals even though
+    # train rows already carry baked prompts from the offline JSONL.
+    if "opsd" in str(prompt_algo).lower():
+        try:
+            from data_utils import set_opsd_prompts  # type: ignore
+        except ImportError:
+            from rl.data_utils import set_opsd_prompts
+
+        set_opsd_prompts()
+    else:
+        set_trainer_type(prompt_algo)
+
+    if "just_grpo" in str(base_algo).lower() and float(getattr(grpo_config, "beta", 0.0) or 0.0) != 0.0:
+        raise ValueError(
+            "block_r1_just_grpo / just_grpo requires beta=0 (no KL / reference policy). "
+            "Pass --beta 0 (and typically --sync_ref_model false)."
+        )
 
     ws = int(os.environ.get("WORLD_SIZE", "1"))
     pdb = int(grpo_config.per_device_train_batch_size)
@@ -249,11 +277,17 @@ def main(grpo_config, model_config):
     except Exception:
         pass
 
-    _PINNED_REVISIONS = {
-        "inclusionAI/LLaDA2.1-mini": "bbb5715c881500b34234071e68dbf38c3d657c4e",
-        "inclusionAI/LLaDA2.0-mini": "d23215abc5f5675daf171f6739d0386eab53f712",
-    }
-    _revision = _PINNED_REVISIONS.get(grpo_config.model_path)
+    from rl.hub_revisions import get_hub_revision, revision_from_model_config
+
+    _revision = get_hub_revision(
+        grpo_config.model_path,
+        override=revision_from_model_config(model_config),
+    )
+    if rmt.is_main_process() and _revision:
+        print(
+            f"[Hub] model_path={grpo_config.model_path} revision={_revision} "
+            f"(pinned; set HF_HUB_OFFLINE=1 to skip online Hub checks)"
+        )
     try:
         _cfg = AutoConfig.from_pretrained(
             grpo_config.model_path, trust_remote_code=True, revision=_revision
@@ -272,7 +306,9 @@ def main(grpo_config, model_config):
     _model_type = getattr(_cfg, "model_type", "")
 
     if _model_type == "llada2_moe":
-        grpo_config.ddp_find_unused_parameters = True
+        # MoE + find_unused=True makes per-rank grad buckets differ under ZeRO/DDP
+        # (NCCL ALLREDUCE NumelIn mismatch). LoRA-only training: keep False.
+        grpo_config.ddp_find_unused_parameters = False
         _load_kwargs = dict(
             pretrained_model_name_or_path=grpo_config.model_path,
             trust_remote_code=True,
@@ -300,6 +336,17 @@ def main(grpo_config, model_config):
     else:
         model = AutoModel.from_pretrained(**_load_kwargs).to(device)
 
+    # SDAR can return logits=None when fuse_cross_entropy is enabled.
+    # RL generation paths require explicit logits tensors.
+    if "sdar" in str(getattr(model.config, "model_type", "")).lower():
+        if getattr(model.config, "fuse_cross_entropy", False):
+            model.config.fuse_cross_entropy = False
+            if rmt.is_main_process():
+                print(
+                    "Disabled fuse_cross_entropy for SDAR "
+                    "(RL generation requires logits)"
+                )
+
     tokenizer = AutoTokenizer.from_pretrained(
         grpo_config.model_path, trust_remote_code=True, revision=_revision
     )
@@ -323,6 +370,183 @@ def main(grpo_config, model_config):
         model.prepare_inputs_for_generation = types.MethodType(
             prepare_inputs_for_generation, model
         )
+
+    # Keep SDAR/TraDo behavior aligned with run_train.py.
+    if "sdar" in getattr(model.config, "model_type", "").lower():
+        import functools
+        import sys
+        from rl.llada2_compat import _detect_rocm
+
+        _is_rocm = _detect_rocm()
+        _inner_tmp = getattr(model, "model", model)
+        _sdar_mod = sys.modules.get(_inner_tmp.__class__.__module__)
+        if _sdar_mod:
+            if hasattr(_sdar_mod, "HAS_FLASH_ATTN"):
+                _sdar_mod.HAS_FLASH_ATTN = False
+
+            _rms_cls = getattr(_sdar_mod, "SDARRMSNorm", None)
+            if _rms_cls is not None:
+
+                def _torch_rms_norm_forward(self, hidden_states):
+                    input_dtype = hidden_states.dtype
+                    hidden_states = hidden_states.to(torch.float32)
+                    variance = hidden_states.pow(2).mean(-1, keepdim=True)
+                    hidden_states = hidden_states * torch.rsqrt(
+                        variance + self.variance_epsilon
+                    )
+                    return self.weight * hidden_states.to(input_dtype)
+
+                _rms_cls.forward = _torch_rms_norm_forward
+
+            if rmt.is_main_process():
+                print(
+                    "Replaced SDARRMSNorm with PyTorch RMSNorm, "
+                    "disabled HAS_FLASH_ATTN for SDAR"
+                )
+
+            if _is_rocm:
+                _attn_cls = getattr(_sdar_mod, "SDARAttention", None)
+                _apply_rotary = getattr(_sdar_mod, "apply_rotary_pos_emb", None)
+                if _attn_cls is not None and _apply_rotary is not None:
+
+                    def _rocm_attn_forward(
+                        self,
+                        hidden_states,
+                        position_embeddings,
+                        attention_mask=None,
+                        past_key_value=None,
+                        cache_position=None,
+                        **kwargs,
+                    ):
+                        input_shape = hidden_states.shape[:-1]
+                        bsz, q_len = input_shape
+                        hidden_shape = (*input_shape, -1, self.head_dim)
+
+                        query_states = self.q_norm(
+                            self.q_proj(hidden_states).view(hidden_shape)
+                        ).transpose(1, 2)
+                        key_states = self.k_norm(
+                            self.k_proj(hidden_states).view(hidden_shape)
+                        ).transpose(1, 2)
+                        value_states = (
+                            self.v_proj(hidden_states)
+                            .view(hidden_shape)
+                            .transpose(1, 2)
+                        )
+
+                        cos, sin = position_embeddings
+                        query_states, key_states = _apply_rotary(
+                            query_states, key_states, cos, sin
+                        )
+
+                        if past_key_value is not None and kwargs.get("store_kv", False):
+                            key_states, value_states = past_key_value.update(
+                                key_states, value_states, self.layer_idx
+                            )
+                        elif (
+                            past_key_value is not None
+                            and not kwargs.get("store_kv", False)
+                            and len(past_key_value) > self.layer_idx
+                        ):
+                            pk, pv = past_key_value[self.layer_idx]
+                            key_states = torch.cat([pk, key_states], dim=-2)
+                            value_states = torch.cat([pv, value_states], dim=-2)
+
+                        n_rep = self.num_key_value_groups
+                        if n_rep > 1:
+                            key_states = (
+                                key_states[:, :, None, :, :]
+                                .expand(-1, -1, n_rep, -1, -1)
+                                .reshape(
+                                    bsz,
+                                    self.num_attention_heads,
+                                    key_states.shape[-2],
+                                    self.head_dim,
+                                )
+                            )
+                            value_states = (
+                                value_states[:, :, None, :, :]
+                                .expand(-1, -1, n_rep, -1, -1)
+                                .reshape(
+                                    bsz,
+                                    self.num_attention_heads,
+                                    value_states.shape[-2],
+                                    self.head_dim,
+                                )
+                            )
+
+                        attn_mask = None
+                        if attention_mask is not None:
+                            k_len = key_states.shape[-2]
+                            am = attention_mask
+                            if am.dim() == 2:
+                                am = am[:, None, None, :k_len]
+                            elif am.dim() == 4:
+                                am = am[:, :, :, :k_len]
+                            if am.dtype == torch.bool:
+                                fmin = torch.finfo(query_states.dtype).min
+                                z = torch.zeros(
+                                    (),
+                                    dtype=query_states.dtype,
+                                    device=am.device,
+                                )
+                                ni = torch.full(
+                                    (),
+                                    fmin,
+                                    dtype=query_states.dtype,
+                                    device=am.device,
+                                )
+                                attn_mask = torch.where(am, z, ni)
+                            else:
+                                attn_mask = am.to(query_states.dtype)
+
+                        attn_output = torch.nn.functional.scaled_dot_product_attention(
+                            query=query_states,
+                            key=key_states,
+                            value=value_states,
+                            attn_mask=attn_mask,
+                            is_causal=False,
+                            scale=self.scaling,
+                        )
+                        attn_output = attn_output.transpose(1, 2).contiguous()
+                        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+                        attn_output = self.o_proj(attn_output)
+                        return attn_output, None
+
+                    _attn_cls.forward = _rocm_attn_forward
+                    if rmt.is_main_process():
+                        print("Applied ROCm attention patch for SDAR")
+
+        _inner = getattr(model, "model", model)
+        _inner_cls = _inner.__class__
+        _orig_inner_fwd = _inner_cls.forward
+        _sdar_bl = _training_attn_block_length(grpo_config)
+
+        @functools.wraps(_orig_inner_fwd)
+        def _sdar_inner_forward(self, input_ids=None, attention_mask=None, **kwargs):
+            if attention_mask is None and input_ids is not None:
+                batch_size, seq_len = input_ids.shape[:2]
+                device = input_ids.device
+                bl = _sdar_bl
+                num_blocks = (seq_len + bl - 1) // bl
+                bm = torch.tril(torch.ones(num_blocks, num_blocks, device=device))
+                attention_mask = (
+                    bm.repeat_interleave(bl, dim=0)[:seq_len, :]
+                    .repeat_interleave(bl, dim=1)[:, :seq_len]
+                    .unsqueeze(0)
+                    .unsqueeze(0)
+                    .expand(batch_size, -1, -1, -1)
+                )
+            return _orig_inner_fwd(
+                self, input_ids=input_ids, attention_mask=attention_mask, **kwargs
+            )
+
+        _inner_cls.forward = _sdar_inner_forward
+        if rmt.is_main_process():
+            print(
+                f"Patched SDAR inner model with block-causal attention "
+                f"(block_length={_sdar_bl})"
+            )
 
     if getattr(model.config, "model_type", "") == "llada2_moe":
         import functools
@@ -368,51 +592,10 @@ def main(grpo_config, model_config):
     controller = None
     eval_callbacks = []
     eval_domains_added = set()
-    tt_eval = str(getattr(grpo_config, "trainer_type", "") or "")
-    is_b1_eval = ("b1_" in tt_eval) or tt_eval.startswith("b1_")
-
-    def _with_block_instruction(system_prompt: str) -> str:
-        """
-        For b1 eval, encourage explicit \\block markers so dynamic_generate can
-        reliably detect block boundaries across tasks.
-        """
-        sp = str(system_prompt or "")
-        if "\\block" in sp:
-            return sp
-        suffix = (
-            "\n\nAppend the tag \\block directly to the end of the last sentence of each reasoning step without starting a new line."
-        )
-        return sp + suffix
-
-    _B1_BLOCK_PROMPT_DOMAINS = {
-        "sudoku",
-        "kodcode",
-        "mbpp",
-        "humaneval",
-        "knights_and_knaves",
-    }
 
     for domain_name in domain_names:
         if domain_name in rmt.DATASET_MAP:
-            ds_cls = rmt.DATASET_MAP[domain_name]
-            ds_kwargs = dict(
-                tokenizer=tokenizer,
-                subsample=rmt.SUB_SAMPLE_MAP.get(domain_name, 100),
-                num_examples=0,
-                add_reasoning=True,
-            )
-            # For b1 variants: ensure eval prompts ask for \\block markers even for
-            # datasets whose default system prompt doesn't mention it (e.g. sudoku/code/knights).
-            if is_b1_eval and domain_name in _B1_BLOCK_PROMPT_DOMAINS:
-                try:
-                    val_dataset = ds_cls(**ds_kwargs)
-                    sp0 = getattr(val_dataset, "system_prompt", "")
-                    setattr(val_dataset, "system_prompt", _with_block_instruction(sp0))
-                except Exception:
-                    ds_kwargs["system_prompt"] = _with_block_instruction("")
-                    val_dataset = ds_cls(**ds_kwargs)
-            else:
-                val_dataset = ds_cls(**ds_kwargs)
+            val_dataset = rmt._make_r1_eval_dataset(tokenizer, domain_name, grpo_config)
             eval_callbacks.append(
                 rmt._r1_per_domain_eval_callback(
                     domain_name,
@@ -431,23 +614,7 @@ def main(grpo_config, model_config):
         for ed in rmt.GURU_TRAIN_EVAL_DOMAINS:
             if ed in eval_domains_added or ed not in rmt.DATASET_MAP:
                 continue
-            ds_cls = rmt.DATASET_MAP[ed]
-            ds_kwargs = dict(
-                tokenizer=tokenizer,
-                subsample=rmt.SUB_SAMPLE_MAP.get(ed, 100),
-                num_examples=0,
-                add_reasoning=True,
-            )
-            if is_b1_eval and ed in _B1_BLOCK_PROMPT_DOMAINS:
-                try:
-                    val_dataset = ds_cls(**ds_kwargs)
-                    sp0 = getattr(val_dataset, "system_prompt", "")
-                    setattr(val_dataset, "system_prompt", _with_block_instruction(sp0))
-                except Exception:
-                    ds_kwargs["system_prompt"] = _with_block_instruction("")
-                    val_dataset = ds_cls(**ds_kwargs)
-            else:
-                val_dataset = ds_cls(**ds_kwargs)
+            val_dataset = rmt._make_r1_eval_dataset(tokenizer, ed, grpo_config)
             eval_callbacks.append(
                 rmt._r1_per_domain_eval_callback(
                     ed,
@@ -471,23 +638,9 @@ def main(grpo_config, model_config):
 
     primary_val_dataset = None
     if primary_eval_domain in rmt.DATASET_MAP:
-        ds_cls = rmt.DATASET_MAP[primary_eval_domain]
-        ds_kwargs = dict(
-            tokenizer=tokenizer,
-            subsample=rmt.SUB_SAMPLE_MAP.get(primary_eval_domain, 100),
-            num_examples=0,
-            add_reasoning=True,
+        primary_val_dataset = rmt._make_r1_eval_dataset(
+            tokenizer, primary_eval_domain, grpo_config
         )
-        if is_b1_eval and primary_eval_domain in _B1_BLOCK_PROMPT_DOMAINS:
-            try:
-                primary_val_dataset = ds_cls(**ds_kwargs)
-                sp0 = getattr(primary_val_dataset, "system_prompt", "")
-                setattr(primary_val_dataset, "system_prompt", _with_block_instruction(sp0))
-            except Exception:
-                ds_kwargs["system_prompt"] = _with_block_instruction("")
-                primary_val_dataset = ds_cls(**ds_kwargs)
-        else:
-            primary_val_dataset = ds_cls(**ds_kwargs)
 
     peft_config = LoraConfig(
         r=model_config.lora_r,
@@ -536,6 +689,9 @@ def main(grpo_config, model_config):
     if rmt.is_main_process():
         if wandb.run is None:
             wandb.init(project=grpo_config.wandb_project, name=grpo_config.run_name)
+        from rl.trainers.wandb_utils import ensure_wandb_step_axis
+
+        ensure_wandb_step_axis()
 
     trainer.train()
 

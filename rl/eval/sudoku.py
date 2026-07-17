@@ -2,47 +2,11 @@ import os
 import re
 import pandas as pd
 from datasets import Dataset as HFDataset
+from rl.eval.eval_protocol import resolve_sudoku_eval_subsample_indices
 from rl.eval.gsm8k import GSM8KDataset
+from rl.data_utils import SUDOKU_BENCHMARK_SYSTEM_PROMPT
 
-# from rl.data_utils import SYSTEM_PROMPT, SUDOKU_SYSTEM_PROMPT
-
-# Align eval Sudoku prompt with dLLM-ESPO (includes an in-prompt example).
-SUDOKU_SYSTEM_PROMPT = """
-Please solve the following 4x4 Sudoku puzzle. The puzzle is provided as a 16-character string reading left-to-right, top-to-bottom, where '0' represents empty cells.
-
-**Rules:**
-- Fill empty cells with digits 1-4.
-- Each row must contain digits 1-4 exactly once.
-- Each column must contain digits 1-4 exactly once.
-- Each 2x2 box must contain digits 1-4 exactly once.
-
-**Example:**
-Puzzle: 0401002010030310
-This puzzle grid looks like this:
-0 4 | 0 1
-0 0 | 2 0
-----+----
-1 0 | 0 3
-0 3 | 1 0
-
-Solution: 2431312412434312
-The solved grid looks like this:
-2 4 | 3 1
-3 1 | 2 4
-----+----
-1 2 | 4 3
-4 3 | 1 2
-
-**Important:** Your solution must be a COMPLETE 16-character string with only the digits 1-4, representing your final solved grid.
-
-Respond in this exact format:
-<reasoning>
-Your step-by-step solving process
-</reasoning>
-<answer>
-[16-character solution string with no spaces or separators]
-</answer>
-"""
+SUDOKU_SYSTEM_PROMPT = SUDOKU_BENCHMARK_SYSTEM_PROMPT
 
 
 class SudokuDataset(GSM8KDataset):
@@ -53,12 +17,29 @@ class SudokuDataset(GSM8KDataset):
         add_reasoning=True,
         system_prompt=SUDOKU_SYSTEM_PROMPT,
         subsample=256,
+        block_grpo_protocol_line=None,
+        eval_seed=None,
     ):
         cur_path = os.path.dirname(os.path.abspath(__file__))
         self.sudoku_file_path = f"{cur_path}/../../dataset/4x4_test_sudoku.csv"
         super().__init__(
-            tokenizer, num_examples, add_reasoning, system_prompt, subsample
+            tokenizer,
+            num_examples,
+            add_reasoning,
+            system_prompt,
+            subsample,
+            block_grpo_protocol_line=block_grpo_protocol_line,
+            eval_seed=eval_seed,
+            log_subsample=False,
         )
+        # Override generic RNG subsample with GDSD-canonical 256 indices when applicable.
+        self.subsample = resolve_sudoku_eval_subsample_indices(
+            len(self.dataset), subsample
+        )
+        if subsample == 256:
+            print(f"evaluating {len(self.subsample)} sudoku examples (GDSD canonical subset)")
+        else:
+            print(f"evaluating {len(self.subsample)} sudoku examples")
 
     def load_test_dataset(self):
         """Load the Sudoku dataset from the CSV file."""
@@ -109,7 +90,6 @@ class SudokuDataset(GSM8KDataset):
         puzzle = self.dataset[self.subsample[idx].item()]["Puzzle"]
         solution = self.dataset[self.subsample[idx].item()]["Solution"]
 
-        # Modified question format to reference the examples in the system prompt
         question = f"Solve the following Sudoku puzzle: {puzzle}\n"
 
         assert len(puzzle) == 16, f"Invalid puzzle length: {len(puzzle)}"

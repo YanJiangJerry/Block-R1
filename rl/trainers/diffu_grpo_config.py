@@ -1,5 +1,8 @@
 """
-Acknowledgment: This code is adapted from the diffu-grpo (d1) official implementation.
+Training / algorithm config for dLLM-RL GRPO-style trainers.
+
+Extends HF ``TrainingArguments`` with diffusion GRPO fields (masking, block
+length, trainer_type) plus method-specific knobs (wd1, Block-GRPO, OPSD, GDSD, …).
 """
 
 from dataclasses import dataclass, field
@@ -332,11 +335,26 @@ class DiffuGRPOConfig(TrainingArguments):
         default=0.2,
         metadata={"help": "Epsilon value for clipping."},
     )
+    epsilon_high: Optional[float] = field(
+        default=None,
+        metadata={
+            "help": "Upper-bound epsilon value for clipping. If not specified, it defaults to the same value as the "
+            "lower-bound specified in argument `epsilon`. Paper DAPO recommends `0.28`."
+        },
+    )
     reward_weights: Optional[list[float]] = field(
         default=None,
         metadata={
             "help": "Weights for each reward function. Must match the number of reward functions. If `None`, all "
             "rewards are weighted equally with weight `1.0`."
+        },
+    )
+    scale_rewards: bool = field(
+        default=True,
+        metadata={
+            "help": "Whether to scale the rewards by dividing them by their standard deviation. If `True` (default), "
+            "the rewards are normalized by the standard deviation, ensuring they have unit variance. If `False`, no "
+            "scaling is applied."
         },
     )
     sync_ref_model: bool = field(
@@ -505,6 +523,156 @@ class DiffuGRPOConfig(TrainingArguments):
         },
     )
 
+    # Block-GRPO: dLLM predicts block size in a 1-token prefix (no external memory)
+    use_block_grpo: bool = field(
+        default=False,
+        metadata={
+            "help": "Enable Block-GRPO: the dLLM outputs a block-size scalar as the first "
+            "completion token (block_length=1), then generates the body with that block size."
+        },
+    )
+    block_grpo_teacher_force_size_token: bool = field(
+        default=True,
+        metadata={
+            "help": "During training, teacher-force the first completion token to the "
+            "stratified block size assigned to each GRPO rollout."
+        },
+    )
+    block_grpo_infer_fallback_block_size: int = field(
+        default=8,
+        metadata={
+            "help": "At eval / inference, if the 1-token block-size prefix is not a "
+            "recognizable candidate digit, use this block size (snapped to candidates)."
+        },
+    )
+    block_grpo_phase1_mode: str = field(
+        default="auto",
+        metadata={
+            "help": "Phase-1 size token selection. auto: teacher-inject stratified "
+            "candidates during training; constrained candidate-logit argmax at eval. "
+            "teacher: always inject stratified tokens when forced sizes are set. "
+            "constrained_logits: always argmax over candidate digit logits. "
+            "diffusion: legacy 1-token diffusion sample + decode."
+        },
+    )
+    block_grpo_single_domain: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": "If set, train on this single domain only (overrides multi-domain list). "
+            "Equivalent to BLOCK_GRPO_DOMAINS=<one> with --dataset <same>."
+        },
+    )
+    # Block-Memory: external learnable memory bank (former Block-GRPO)
+    use_block_memory: bool = field(
+        default=False,
+        metadata={
+            "help": "Enable Block-Memory: retrieve block size from a learnable memory bank "
+            "over prompt embeddings (no dLLM size token)."
+        },
+    )
+    block_grpo_block_size_candidates: str = field(
+        default="1,4,8,16,32,64",
+        metadata={
+            "help": "Comma-separated block size candidates for Block-GRPO / Block-Memory."
+        },
+    )
+    block_memory_block_size_candidates: Optional[str] = field(
+        default=None,
+        metadata={"help": "Block-Memory candidates; defaults to block_grpo_block_size_candidates."},
+    )
+    block_grpo_lr: float = field(
+        default=0.1,
+        metadata={"help": "EMA learning rate for Block-GRPO memory updates."},
+    )
+    block_grpo_memory_lr: Optional[float] = field(
+        default=None,
+        metadata={
+            "help": "Optimizer learning rate for the Block-GRPO memory bank parameter group. "
+            "If None, uses the global learning_rate."
+        },
+    )
+    block_grpo_memory_weight_decay: float = field(
+        default=0.0,
+        metadata={
+            "help": "Weight decay for Block-GRPO memory bank parameter group (default: 0)."
+        },
+    )
+    block_grpo_exploration_rate: float = field(
+        default=0.1,
+        metadata={"help": "Epsilon-greedy exploration rate for Block-GRPO selection."},
+    )
+    block_grpo_temperature: float = field(
+        default=1.0,
+        metadata={"help": "Softmax temperature for Block-GRPO energy retrieval."},
+    )
+    block_grpo_efficiency_weight: float = field(
+        default=0.1,
+        metadata={
+            "help": "Block-GRPO efficiency bonus: add α*(b/b_max) to reward before GRPO "
+            "normalization (favors larger block sizes when accuracy is equal)."
+        },
+    )
+    block_grpo_lambda_z: float = field(
+        default=1.0,
+        metadata={"help": "Weight for the high-level Block-GRPO loss term L_z."},
+    )
+    block_grpo_clip_eps: float = field(
+        default=0.2,
+        metadata={"help": "Clip epsilon for Block-GRPO high-level ratio r(z)."},
+    )
+    block_grpo_group_stratify: bool = field(
+        default=True,
+        metadata={
+            "help": "If True, assign diverse block sizes within each GRPO group "
+            "(approx. without replacement) when possible."
+        },
+    )
+    block_grpo_memory_path: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": "Block-Memory: optional path to block_memory_bank.json for initialization."
+        },
+    )
+    block_memory_memory_path: Optional[str] = field(
+        default=None,
+        metadata={"help": "Alias for block_grpo_memory_path (Block-Memory bank JSON)."},
+    )
+    block_grpo_save_memory: bool = field(
+        default=True,
+        metadata={"help": "Block-Memory: save block_memory_bank.json alongside checkpoints."},
+    )
+    block_memory_save_memory: bool = field(
+        default=True,
+        metadata={"help": "Block-Memory: save block_memory_bank.json alongside checkpoints."},
+    )
+    block_grpo_domains: Optional[str] = field(
+        default="gsm8k,math,countdown,sudoku,kodcode,knights_and_knaves",
+        metadata={
+            "help": "Comma-separated domain names for Block-GRPO / Block-Memory multi-domain training. "
+            "When set and contains >1 domain, training data is mixed with equal per-domain sampling. "
+            "This does NOT use Block-R1 offline block-size labels."
+        },
+    )
+    block_memory_domains: Optional[str] = field(
+        default=None,
+        metadata={"help": "Block-Memory multi-domain list; defaults to block_grpo_domains."},
+    )
+    block_grpo_balance_domains: bool = field(
+        default=True,
+        metadata={
+            "help": "If True, balance Block-GRPO multi-domain training by subsampling each domain "
+            "to the minimum domain size before concatenation and shuffle."
+        },
+    )
+    block_grpo_eval_domains: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": "Comma-separated domains for in-training eval callbacks. "
+            "If None, uses block_grpo_domains when multi-domain training is enabled, "
+            "otherwise falls back to --dataset."
+        },
+    )
+
     # StableDRL (SPG + ELBO/EUBO mix + optional SNIS; ported from dLLM-DRL)
     # Defaults match dLLM-DRL ``SPGConfig`` / ``training_loop_spg_snis`` (use_snis off, num_mc_samples=1).
     # If False, will not use SNIS and only use ELBO/EUBO for SPG.
@@ -555,6 +723,24 @@ class DiffuGRPOConfig(TrainingArguments):
         },
     )
 
+    # JustGRPO (ported from LeapLabTHU/JustGRPO; AR rollout + exact AR log-prob GRPO)
+    just_grpo_rollout_block_length: int = field(
+        default=1,
+        metadata={
+            "help": "Block length during JustGRPO rollout (1 = autoregressive left-to-right)."
+        },
+    )
+    just_grpo_rollout_steps: Optional[int] = field(
+        default=None,
+        metadata={
+            "help": "Denoising steps during JustGRPO rollout. Default: max_completion_length."
+        },
+    )
+    just_grpo_gain: float = field(
+        default=1.0,
+        metadata={"help": "Loss scale gain (matches JustGRPO logprob_loss gain)."},
+    )
+
     # ESPO (ported from dLLM-ESPO; ELBO-based sequence-level policy optimization)
     espo_num_mc: int = field(
         default=2,
@@ -563,4 +749,112 @@ class DiffuGRPOConfig(TrainingArguments):
     espo_reduce_var: bool = field(
         default=True,
         metadata={"help": "ESPO: use coupled estimator to reduce ELBO variance (matches dLLM-ESPO default)."},
+    )
+
+    # OPSD (On-policy Self-distillation via generalized JSD; ported from d-OPSD)
+    opsd_batch_divide: int = field(
+        default=12,
+        metadata={
+            "help": "Micro-steps per rollout; set num_iterations to the same value. "
+            "Splits trajectory JSD backward to reduce OOM."
+        },
+    )
+    opsd_passk: int = field(
+        default=1,
+        metadata={"help": "Max reasoning trajectories per prompt (pass@k sampling)."},
+    )
+    opsd_passk_temperature: float = field(
+        default=0.7,
+        metadata={"help": "Temperature for pass@k re-sampling when first trajectory is wrong."},
+    )
+    opsd_teacher_retain_ratio: float = field(
+        default=0.25,
+        metadata={"help": "Fraction of future tokens injected into teacher trajectory per step."},
+    )
+    opsd_fixed_teacher: bool = field(
+        default=False,
+        metadata={"help": "If True and using PEFT, teacher forward disables LoRA adapters."},
+    )
+    opsd_top_k_loss: Optional[int] = field(
+        default=None,
+        metadata={"help": "Restrict JSD to teacher top-k tokens (None = full vocab)."},
+    )
+    opsd_jsd_beta: float = field(
+        default=0.5,
+        metadata={"help": "Generalized JSD interpolation β (0=forward KL, 1=reverse KL)."},
+    )
+    opsd_jsd_token_clip: Optional[float] = field(
+        default=None,
+        metadata={"help": "Per-token JSD clip before reduction (None = no clip)."},
+    )
+    opsd_add_ref: bool = field(
+        default=False,
+        metadata={"help": "Use teacher_prompt with reference solution (AR-style OPSD ablation)."},
+    )
+    opsd_diff_student_mask: bool = field(
+        default=False,
+        metadata={"help": "Use student mask-diff positions instead of teacher top-2 confidence."},
+    )
+    opsd_sudoku_threshold: float = field(
+        default=0.9,
+        metadata={"help": "Sudoku cell accuracy threshold to apply JSD loss."},
+    )
+    opsd_debug: bool = field(
+        default=False,
+        metadata={"help": "Verbose OPSD logging."},
+    )
+    opsd_generation_batch_size: int = field(
+        default=1,
+        metadata={"help": "Prompts per diffusion generation chunk (keep 1 for trajectory memory)."},
+    )
+    opsd_teacher_max_prompt_length: Optional[int] = field(
+        default=None,
+        metadata={"help": "Max teacher prompt length when opsd_add_ref is True."},
+    )
+    opsd_domains: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": "Comma-separated domains for multi-domain OPSD training (like block_grpo_domains). "
+            "If set with trainer_type opsd/b1_opsd, merges and balances domains via create_multi_domain_dataset."
+        },
+    )
+    opsd_balance_domains: bool = field(
+        default=True,
+        metadata={"help": "Balance opsd_domains to min domain size before shuffle."},
+    )
+
+    # d2 step merge (This is the number of denoising-trajectory segments in d2 method)
+    d2_N: int = field(
+        default=1,
+        metadata={
+            "help": "d2-StepMerge: number of denoising-trajectory segments (N=1 ≈ DiffuGRPO). "
+            "Require gradient_accumulation_steps %% d2_N == 0. Scripts typically use N=8 with "
+            "grad_accum=16 (gsm8k) or N=16 with grad_accum=32 (math/countdown)."
+        },
+    )
+
+    # GDSD
+    gdsd_psi: float = field(
+        default=10.0,
+        metadata={"help": "Guidance strength ψ for GDSD MSE target (ΔS/L ≈ ψ·A)."},
+    )
+    gdsd_num_mc: int = field(
+        default=2,
+        metadata={"help": "Monte-Carlo mask samples per denoise-score estimate."},
+    )
+    gdsd_use_tlc: bool = field(
+        default=True,
+        metadata={"help": "Use TLC (logit centralization + time reweighting)."},
+    )
+    gdsd_reduce_var: bool = field(
+        default=True,
+        metadata={"help": "Coupled complementary masking on the non-TLC path."},
+    )
+    gdsd_leave_one_out: bool = field(
+        default=True,
+        metadata={"help": "Leave-one-out advantages within GRPO groups."},
+    )
+    gdsd_domains: Optional[str] = field(
+        default=None,
+        metadata={"help": "Comma-separated domains for multi-domain GDSD."},
     )

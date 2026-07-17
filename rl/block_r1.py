@@ -1310,7 +1310,7 @@ def _build_argparser() -> argparse.ArgumentParser:
             "Run each (domain, block_size) in a separate accelerate subprocess so OOM/kill only affects "
             "that slice; the driver continues with the next slice. "
             "Must be invoked WITHOUT accelerate (single-process driver). "
-            "Prefer updating block_data.sh to call `python -m rl.block_r1 eval_multi_block --resilient ...`."
+            "Prefer updating start_block_dataset.sh to call `python -m rl.block_r1 eval_multi_block --resilient ...`."
         ),
     )
     p_eval.add_argument(

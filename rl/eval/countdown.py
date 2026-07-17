@@ -20,13 +20,15 @@ Your reasoning here
 )
 
 
-CTD_SYSTEM_PROMPT = """You are a mathematical expert solving Countdown questions.
+# NOTE: For baseline evaluation we disable \\block prompting by default (use baseline prompt above).
+# Keep the \\block variant here for reference/ablation.
+CTD_SYSTEM_PROMPT_BLOCK = """You are a mathematical expert solving Countdown questions.
 Your Task: Given a list of numbers and a target integer, construct an arithmetic expression that evaluates exactly to the target.
  
 STRICT CONSTRAINTS ON NUMBER USAGE:
 1. **NO EXTERNAL NUMBERS**: You must use ONLY and ALL the numbers provided in the input list. Do not introduce any other integers (e.g., do not use 1 or 2 unless they are explicitly in the provided list).
 2. **EXACTLY ONCE**: You must use EACH number from the provided list EXACTLY ONCE. You cannot skip any number, and you cannot reuse any number multiple times.
-3. **NO SPACES OR SEPARATORS**: You may use the operations +, -, *, and / as needed. After reasoning, provide only your final expression inside <answer></answer> tags without including an equals sign or the target number. For example, if the numbers are [2, 3, 4] and the target is 5, a valid answer is: <answer>\n2*4-3\n</answer>"
+3. **NO SPACES OR SEPARATORS**: You may use the operations +, -, *, and / as needed. After reasoning, provide only your final expression inside <answer></answer> tags without including an equals sign or the target number. For example, if the numbers are [2, 3, 4] and the target is 5, a valid answer is: <answer>\n2*4-3\n</answer>
  
 You should provide clear, logical reasoning step by step. Append the tag \\block directly to the end of the last sentence of each reasoning step without starting a new line.
 After reasoning, provide only your final expression inside \\boxed{} tags. Do not include " = target" inside the box. Respond exactly in the following format:
@@ -48,6 +50,8 @@ class CTDDataset(GSM8KDataset):
         add_reasoning=True,
         system_prompt=CTD_SYSTEM_PROMPT,
         subsample=256,
+        block_grpo_protocol_line=None,
+        eval_seed=None,
     ):
         if num_examples > 0:
             warnings.warn(
@@ -59,6 +63,8 @@ class CTDDataset(GSM8KDataset):
             add_reasoning,
             system_prompt,
             subsample,
+            block_grpo_protocol_line=block_grpo_protocol_line,
+            eval_seed=eval_seed,
         )  # num_examples = always 0
 
     def load_test_dataset(self):

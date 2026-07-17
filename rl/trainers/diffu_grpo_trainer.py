@@ -1,5 +1,8 @@
 """
-This code follows diffu grpo official implementation.
+DiffuGRPO (d1) trainer for dLLM-RL.
+
+Masked-diffusion GRPO: random remasking of completions, per-token ELBO
+log-probs, and a clipped policy ratio (plus optional β·KL to a reference).
 """
 
 import warnings
@@ -106,6 +109,10 @@ class DiffuGRPOTrainer(GRPOTrainer):
             optimizers=optimizers,
             peft_config=peft_config,
         )
+        # TRL>=0.16 exposes epsilon_low/epsilon_high; this repo still clips with self.epsilon.
+        if not hasattr(self, "epsilon"):
+            eps = float(getattr(args, "epsilon", 0.2))
+            self.epsilon = getattr(self, "epsilon_low", eps)
 
     @profiling_decorator
     def compute_loss(
@@ -128,8 +135,10 @@ class DiffuGRPOTrainer(GRPOTrainer):
             1
         )  # only compute logits for completion tokens
 
-        # Get the current iteration index and corresponding mask seed
-        this_itr_idx = self._step % self.args.num_iterations
+        # GA-aware inner-iteration index (matches GDSD / d2-StepMerge).
+        ga = int(getattr(self.args, "gradient_accumulation_steps", 1) or 1)
+        ni = int(self.args.num_iterations)
+        this_itr_idx = ((self._step - 1) % (ni * ga)) // ga
         this_itr_mask_seed = mask_seeds[this_itr_idx]
         input_ids = input_ids.unsqueeze(0)
         per_token_logps = self._get_per_token_logps(
@@ -471,22 +480,9 @@ class DiffuGRPOTrainer(GRPOTrainer):
         return inputs
 
     def evaluate(self, eval_dataset=None, ignore_keys=None, metric_key_prefix="eval"):
-        # Skip the normal evaluation and just run the callbacks
-        self._memory_tracker.start()
-        metrics = {}
+        from rl.trainers.eval_callback import dispatch_trainer_eval_callbacks
 
-        # Run callbacks
-        for callback in self.callback_handler.callbacks:
-            callback.on_evaluate(
-                self.args,
-                self.state,
-                self.control,
-                accelerator=self.accelerator,
-                model=self.model,
-            )
-
-        self._memory_tracker.stop_and_update_metrics(metrics)
-        return metrics
+        return dispatch_trainer_eval_callbacks(self)
 
     def _generate_and_score_completions(
         self, inputs: dict[str, Union[torch.Tensor, Any]]
@@ -546,10 +542,11 @@ class DiffuGRPOTrainer(GRPOTrainer):
                 batch_prompt_ids = prompt_ids[i:end_idx]
                 batch_prompt_mask = prompt_mask[i:end_idx]
 
-                # R1/Block-R1 b1 variants keep trainer_type like "r1_b1_d1" (and Block-R1
-                # scripts pass "br1_b1_d1" which run_block_r1 maps to "r1_b1_d1").
-                # Use substring check so dynamic_generate is enabled for both.
-                if "b1_d1" in str(self.args.trainer_type):
+                # R1/Block-R1 b1 variants keep trainer_type like "r1_b1_d1" / "r1_b1_d2"
+                # (Block-R1 scripts pass "br1_b1_*" which run_block_r1 maps to "r1_b1_*").
+                if ("b1_d1" in str(self.args.trainer_type)) or (
+                    "b1_d2" in str(self.args.trainer_type)
+                ) or ("b1_gdsd" in str(self.args.trainer_type)):
                     batch_prompt_completion_ids, batch_entropy_rewards = (
                         dynamic_generate(
                             model=unwrapped_model,
@@ -615,12 +612,11 @@ class DiffuGRPOTrainer(GRPOTrainer):
 
         all_old_per_token_logps = []
         all_ref_per_token_logps = []
+        prompt_completion_ids_expanded = prompt_completion_ids.unsqueeze(0).expand(
+            self.num_iterations, -1, -1
+        )
         with torch.no_grad():
             if self.num_iterations > 1:
-                # repeat prompt completion ids self.num_iterations times
-                prompt_completion_ids_expanded = prompt_completion_ids.unsqueeze(
-                    0
-                ).expand(self.num_iterations, -1, -1)
                 old_per_token_logps = self._get_per_token_logps(
                     self.model,
                     prompt_completion_ids_expanded,
@@ -717,6 +713,10 @@ class DiffuGRPOTrainer(GRPOTrainer):
 
         entropy_rewards_tensor = gather(entropy_rewards_tensor)
         rewards += entropy_rewards_tensor.to(rewards.device)
+
+        adjust = getattr(self, "_maybe_adjust_rollout_rewards", None)
+        if adjust is not None:
+            rewards = adjust(rewards, device)
 
         advantages, std_grouped_rewards, zero_std_ratio = (
             grpo_group_normalized_advantages(rewards, self.num_generations)
@@ -825,8 +825,13 @@ class DiffuGRPOTrainer(GRPOTrainer):
                         "completion": completions_to_log,
                         "reward": rewards.tolist(),
                     }
+                    from rl.trainers.wandb_utils import log_wandb
+
                     df = pd.DataFrame(table)
-                    wandb.log({"completions": wandb.Table(dataframe=df)})
+                    log_wandb(
+                        self.state.global_step,
+                        {"completions": wandb.Table(dataframe=df)},
+                    )
 
         return {
             "prompt_ids": prompt_ids,

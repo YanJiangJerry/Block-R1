@@ -1,5 +1,8 @@
 """
-This code follows b1 official implementation.
+b1 dynamic block decode for dLLM-RL.
+
+Semi-AR diffusion generation that truncates each block when a ``\\block``
+marker appears, and returns per-sample block-entropy rewards for training.
 """
 
 import time

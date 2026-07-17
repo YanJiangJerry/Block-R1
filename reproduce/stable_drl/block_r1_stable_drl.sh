@@ -8,12 +8,16 @@
 #SBATCH --cpus-per-task=10
 #SBATCH --mem=200G
 #SBATCH --time=160:00:00
-#SBATCH --partition=gpu_sxm
-#SBATCH --qos=sxm
-#SBATCH --gres=gpu:h100:4
+#SBATCH --partition=<YOUR_PARTITION>
+#SBATCH --qos=<YOUR_QOS>
+#SBATCH --gres=gpu:4
 #SBATCH --account=<YOUR_ACCOUNT>
 #SBATCH -o ./logs/%A.output
 #SBATCH -e ./logs/%A.error
+
+_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../../env_common.sh
+source "${_SCRIPT_DIR}/../../env_common.sh"
 
 module --ignore_cache load gcc/12.3.0
 module --ignore_cache load cuda/12.2.0
@@ -51,7 +55,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 accelerate launch \
     --model_path "$MODEL_NAME" \
     --num_iterations "$NUM_ITER" \
     --dataset gsm8k \
-    --trainer_type br1_stable_drl \
+    --trainer_type block_r1_stable_drl \
     --use_r1 true \
     --use_block_r1_dataset true \
     --block_r1_train_jsonl "$BLOCK_R1_TRAIN_JSONL" \

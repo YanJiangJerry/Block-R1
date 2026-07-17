@@ -2,6 +2,7 @@ import random
 import numpy as np
 import torch
 from datasets import load_dataset
+from rl.eval.eval_protocol import make_eval_subsample_indices
 from rl.eval.parsers import Parser
 
 # from rl.data_utils import SYSTEM_PROMPT, SUDOKU_SYSTEM_PROMPT
@@ -22,7 +23,9 @@ Your reasoning here
 # Step 2, ... \\block
 # ...
 # Step n, ... \\block
-GSM_SYSTEM_PROMPT = """You are a math expert. You will be given a question to solve. You should provide clear, logical reasoning step by step.
+# NOTE: For baseline evaluation we disable \\block prompting by default (use baseline prompt above).
+# Keep the \\block variant here for reference/ablation.
+GSM_SYSTEM_PROMPT_BLOCK = """You are a math expert. You will be given a question to solve. You should provide clear, logical reasoning step by step.
 Append the tag \\block directly to the end of the last sentence of each reasoning step without starting a new line.
 After reasoning, wrap only the final answer in a \\boxed{} tag. Respond exactly in the following format:
 <reasoning>
@@ -33,8 +36,7 @@ Step n, ... \\block
 </reasoning>
 <answer>
 \\boxed{...}
-</answer>"
-"""
+</answer>"""
 
 
 class GSM8KDataset(torch.utils.data.Dataset):
@@ -45,20 +47,26 @@ class GSM8KDataset(torch.utils.data.Dataset):
         add_reasoning=True,
         system_prompt=GSM_SYSTEM_PROMPT,
         subsample=-1,
+        block_grpo_protocol_line=None,
+        eval_seed=None,
+        log_subsample=True,
     ):
         self.tokenizer = tokenizer
         self.num_examples = num_examples
         self.add_reasoning = add_reasoning
         self.system_prompt = system_prompt
+        self.block_grpo_protocol_line = block_grpo_protocol_line
         self.load_test_dataset()
         self.create_few_shot_prompt()
 
-        self.subsample = (
-            np.random.choice(len(self.dataset), subsample, replace=False)
-            if subsample != -1
-            else np.arange(len(self.dataset))
-        )
-        print(f"evaluating {len(self.subsample)} examples")
+        if subsample != -1:
+            self.subsample = make_eval_subsample_indices(
+                len(self.dataset), subsample, eval_seed
+            )
+        else:
+            self.subsample = np.arange(len(self.dataset))
+        if log_subsample:
+            print(f"evaluating {len(self.subsample)} examples")
         assert subsample <= len(
             self.dataset
         ), "Subsample size is greater than dataset size"
@@ -75,7 +83,13 @@ class GSM8KDataset(torch.utils.data.Dataset):
             prompt = f"{self.few_shot_prompt}\n\nQuestion: {input_text}\nAnswer:\n"
         else:
             prompt = input_text
-        messages = [{"role": "user", "content": self.system_prompt + "\n\n" + prompt}]
+        from rl.trainers.block_grpo_utils import append_protocol_to_content
+
+        content = append_protocol_to_content(
+            f"{self.system_prompt}\n\n{prompt}",
+            getattr(self, "block_grpo_protocol_line", None),
+        )
+        messages = [{"role": "user", "content": content}]
         user_input = self.tokenizer.apply_chat_template(
             messages, add_generation_prompt=True, tokenize=False
         )

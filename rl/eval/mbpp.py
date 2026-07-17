@@ -21,11 +21,19 @@ class MBPPDataset(GSM8KDataset):
         add_reasoning=True,
         system_prompt=MBPP_SYSTEM_PROMPT,
         subsample=256,
+        block_grpo_protocol_line=None,
+        eval_seed=None,
     ):
         cur_path = os.path.dirname(os.path.abspath(__file__))
         self.mbpp_file_path = f"{cur_path}/../../dataset/mbpp/mbpp.jsonl"
         super().__init__(
-            tokenizer, num_examples, add_reasoning, system_prompt, subsample
+            tokenizer,
+            num_examples,
+            add_reasoning,
+            system_prompt,
+            subsample,
+            block_grpo_protocol_line=block_grpo_protocol_line,
+            eval_seed=eval_seed,
         )
 
     def load_test_dataset(self):
@@ -48,6 +56,11 @@ class MBPPDataset(GSM8KDataset):
         content = prompt + "\n\n" + str_pass_test
         if getattr(self, "system_prompt", None):
             content = str(self.system_prompt) + "\n\n" + content
+        from rl.trainers.block_grpo_utils import append_protocol_to_content
+
+        content = append_protocol_to_content(
+            content, getattr(self, "block_grpo_protocol_line", None)
+        )
         messages = [{"role": "user", "content": content}]
         user_input = self.tokenizer.apply_chat_template(
             messages, add_generation_prompt=True, tokenize=False

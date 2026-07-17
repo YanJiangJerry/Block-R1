@@ -9,7 +9,7 @@
 #SBATCH --partition=gpu_sxm
 #SBATCH --qos=sxm
 #SBATCH --gres=gpu:h100:4
-#SBATCH --account=a_eecs_ds
+#SBATCH --account=<YOUR_ACCOUNT>
 #SBATCH -o ./logs/%A_sft.output
 #SBATCH -e ./logs/%A_sft.error
 

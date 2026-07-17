@@ -24,7 +24,8 @@ Main components:
 - **Benchmark coverage**: Diverse domains covering code, maths, puzzles, general knowledge, and advanced reasoning.
 - **Block-R1 dataset construction**: Build block-based training data by comparing a student and a teacher dLLM across different block sizes.
 - **Dynamic block size generation**: Support **b1**, a dynamic-size reasoning block method for dLLMs.
-- **RL methods for dLLMs**: Reproduce multiple RL algorithm families under a unified codebase.
+- **RL methods for dLLMs**: Reproduce multiple RL algorithm families under a unified codebase and consistent evaluation (including JustGRPO).
+- **Self-distillation methods for dLLMs**: Support D-OPSD and GDSD (trajectory / score distillation, distinct from RL).
 - **Backbone dLLMs**: Support LLaDA, LLaDA 1.5, LLaDA2 mini, Dream, SDAR, and TraDo.
 - **Cross-vendor GPUs**: Support both NVIDIA CUDA and AMD ROCm environments.
 
@@ -37,7 +38,7 @@ Main components:
 - [Quick Start](#quick-start)
 - [Repository Structure](#repository-structure)
 - [Supported dLLM Models](#supported-dllm-models)
-- [Supported RL for dLLM Methods](#supported-rl-for-dllm-methods)
+- [Supported Methods](#supported-methods)
 - [Benchmark Domains and Data](#benchmark-domains-and-data)
 - [Block-R1 Dataset](#block-r1-dataset)
 - [Pipeline](#pipeline)
@@ -54,8 +55,10 @@ Main components:
   - Build block-based training data by comparing model A and model B across different block sizes.
 - **Dynamic-size reasoning blocks**
   - Support **b1**, a dynamic block size generation method for diffusion large language models.
-- **Reproducible RL recipes**
-  - Reproduce d1, GRPO, WD1, GDPO, MDPO, StableDRL, and ESPO under `reproduce/`.
+- **Reproducible training recipes**
+  - Reproduce RL methods (d1, GRPO, WD1, GDPO, MDPO, StableDRL, ESPO, JustGRPO, d2) and most recent self-distillation methods (D-OPSD, GDSD) under `reproduce/`.
+- **Block-size scheduling**
+  - Support **b1**, **Block-GRPO**, **Block-Memory**, online **R1**, and offline **Block-R1** block-size recipes.
 - **Cross-vendor GPU support**
   - Support both NVIDIA CUDA and AMD ROCm environments.
 
@@ -185,30 +188,35 @@ Block-R1/
 ├── data/                              # Store all data and model from Hugging Face
 ├── rl/                                # Main function entry
 │   ├── block_r1.py
+│   ├── run_train.py                   # single-/multi-domain + block_grpo/block_memory
+│   ├── run_multi_train.py             # R1 online multi-domain
+│   ├── run_block_r1.py                # Block-R1 offline JSONL
 │   ├── eval/
+│   │   ├── eval.py                    # final benchmark eval
+│   │   ├── eval_protocol.py           # shared train/test prompts & subsample
+│   │   └── ...
 │   └── trainers/
-│       ├── block_r1_trainer.py        # Block-R1 / R1 wrappers (dynamic block scheduling)
-│       ├── diffu_grpo_trainer.py      # d1 / diffusion-GRPO (token-level clipped objective)
-│       ├── wd1_grpo_trainer.py        # WD1 (NSR+PSR reweighting)
-│       ├── gdpo_trainer.py            # GDPO (sequence-level clipped ratio)
-│       ├── mdpo_trainer.py            # MDPO
-│       ├── espo_trainer.py            # ESPO (sequence-level clipped ratio, ELBO-based)
-│       ├── stable_drl_trainer.py      # StableDRL (SPG/SNIS objective)
-│       ├── stable_drl_svpo.py         # StableDRL core math (SPG bound + optional SNIS)
-│       ├── eval_callback.py           # periodic eval + wandb logging
-│       ├── diffu_grpo_config.py       # config dataclass (CLI/yaml fields)
-│       ├── likelihood_estimators.py   # GDPO logp estimators
-│       ├── dynamic_generate.py        # b1 dynamic generation helpers
-│       ├── cross_domain_generate.py   # cross-domain generation utilities
-│       └── train_utils.py
+│       ├── diffu_grpo_trainer.py      # d1 / diffusion-GRPO
+│       ├── wd1_grpo_trainer.py        # WD1
+│       ├── gdpo_trainer.py / mdpo_trainer.py / espo_trainer.py
+│       ├── stable_drl_trainer.py      # StableDRL
+│       ├── just_grpo_trainer.py       # JustGRPO (AR rollout)
+│       ├── d2_grpo_trainer.py         # d2 StepMerge
+│       ├── opsd_trainer.py            # D-OPSD (self-distillation)
+│       ├── gdsd_trainer.py            # GDSD (self-distillation)
+│       ├── block_grpo_trainer.py      # Block-GRPO size-token scheduling
+│       ├── block_memory_trainer.py    # Block-Memory bank scheduling
+│       ├── block_r1_trainer.py        # Block-R1 offline helpers
+│       ├── cross_domain_generate.py   # R1 wrappers
+│       ├── dynamic_generate.py        # b1 dynamic generation
+│       ├── eval_callback.py
+│       └── diffu_grpo_config.py
 ├── reproduce/
-│   ├── d1/
-│   ├── grpo/
-│   ├── wd1/
-│   ├── gdpo/
-│   ├── mdpo/
-│   ├── stable_drl/
-│   └── espo/
+│   ├── d1/ / grpo/ / wd1/ / gdpo/ / mdpo/ / stable_drl/ / espo/
+│   ├── just_grpo/                     # JustGRPO recipes
+│   ├── d2/                            # d2 + optional SFT recipes
+│   ├── opsd/                          # D-OPSD self-distillation
+│   └── gdsd/                          # GDSD self-distillation
 ├── logs/
 ├── sft/
 ├── dataset/
@@ -237,27 +245,105 @@ Block-R1 supports 10 dLLM backbone models. All training and evaluation scripts a
 For example, `eval_backbone.sh` loops over a configurable `MODEL_PATHS` array. The default model list includes LLaDA 1.5, SDAR, TraDo, Dream-7B, and LLaDA2 mini.
 
 
-## Supported RL for dLLM Methods
+## Supported Methods
 
-Block-R1 supports 7 latest RL-for-dLLM methods under `reproduce/` (one folder per method):
+Block-R1 groups training recipes into **RL methods**, **self-distillation methods**, and **block-size scheduling** layers. Self-distillation (OPSD / GDSD) does **not** use a clipped policy-gradient / GRPO reward objective; it distills from on-policy denoising trajectories. RL methods (JustGRPO, d2, d1, WD1, …) optimize reward-weighted policy objectives.
 
-| Directory | Paper title |
-| --- | --- |
-| `reproduce/d1/` | *d1: Scaling Reasoning in Diffusion Large Language Models via Reinforcement Learning* (Diffusion-GRPO + SFT) |
-| `reproduce/grpo/` | *d1: Scaling Reasoning in Diffusion Large Language Models via Reinforcement Learning* (Diffusion-GRPO) |
-| `reproduce/wd1/` | *WD1: Weighted Policy Optimization for Reasoning in Diffusion Language Models* |
-| `reproduce/gdpo/` | *Improving Reasoning for Diffusion Language Models via Group Diffusion Policy Optimization* |
-| `reproduce/mdpo/` | *MDPO: Overcoming the Training-Inference Divide of Masked Diffusion Language Models* |
-| `reproduce/stable_drl/` | *Stabilizing Reinforcement Learning for Diffusion Language Models* |
-| `reproduce/espo/` | *Principled RL for Diffusion LLMs Emerges from a Sequence-Level Perspective* |
+### RL methods (`reproduce/`)
+
+| Directory | Method | Paper / notes |
+| --- | --- | --- |
+| `reproduce/d1/` | d1 / Diffusion-GRPO (+ SFT) | *d1: Scaling Reasoning in Diffusion Large Language Models via Reinforcement Learning* |
+| `reproduce/grpo/` | Diffusion-GRPO | Same paper family as d1, without the SFT stage |
+| `reproduce/wd1/` | WD1 | *WD1: Weighted Policy Optimization for Reasoning in Diffusion Language Models* |
+| `reproduce/gdpo/` | GDPO | *Improving Reasoning for Diffusion Language Models via Group Diffusion Policy Optimization* |
+| `reproduce/mdpo/` | MDPO | *MDPO: Overcoming the Training-Inference Divide of Masked Diffusion Language Models* |
+| `reproduce/stable_drl/` | StableDRL | *Stabilizing Reinforcement Learning for Diffusion Language Models* |
+| `reproduce/espo/` | ESPO | *Principled RL for Diffusion LLMs Emerges from a Sequence-Level Perspective* |
+| `reproduce/just_grpo/` | **JustGRPO** | AR rollout (`block_length=1`) + exact AR logp; requires `--beta 0` |
+| `reproduce/d2/` | **d2** (StepMerge) | N-segment denoising trajectory likelihood; optional SFT scripts `d2_SFT_*.sh` |
+
+Example RL launches:
+
+```bash
+bash reproduce/just_grpo/just_grpo_gsm8k.sh
+bash reproduce/d2/b1_d2_gsm8k.sh
+bash reproduce/d2/d2_SFT_gsm8k.sh   # SFT before d2 RL when required
+```
+
+### Self-distillation methods
+
+**OPSD** (D-OPSD) and **GDSD** are on-policy **self-distillation** algorithms. They share the same `rl/run_train.py` entrypoint and can compose with b1 / Block-GRPO / Block-Memory / R1, but their loss is distillation-based rather than reward-weighted GRPO:
+
+| Directory | `--trainer_type` | What it optimizes | Unlike JustGRPO / d2 / d1 |
+| --- | --- | --- | --- |
+| `reproduce/opsd/` | `opsd` / `b1_opsd` | On-policy trajectory **generalized JSD** between student and teacher denoising distributions | No clipped PG ratio on task reward; uses D-OPSD system prompts (`set_opsd_prompts`) for train and in-loop eval |
+| `reproduce/gdsd/` | `gdsd` / `b1_gdsd` | Guided **denoise-score MSE** with leave-one-out advantages | Score-matching style objective, not sequence-level GRPO |
+
+```bash
+# Self-distillation (single- or multi-domain)
+bash reproduce/opsd/opsd_single_domain.sh
+bash reproduce/opsd/opsd_multi_domain.sh
+bash reproduce/gdsd/gdsd_single_domain.sh
+bash reproduce/gdsd/gdsd_multi_domain.sh
+```
+
+Prompt / eval notes for self-distillation:
+
+- OPSD replaces GSM/MATH/Countdown/Sudoku system prompts via `rl/data_utils.py` (`OPSD_*` prompts) and `rl/eval/eval_protocol.py` (`resolve_opsd_eval_system_prompt`).
+- GDSD Sudoku eval aligns with the shared Sudoku benchmark prompt; the 256-question Sudoku subset uses `dataset/sudoku_eval_256_indices.json`.
+
+### Trainer types and block methods (CLI)
+
+Three entrypoints; pick by method family:
+
+| Entry script | `--trainer_type` prefix | Purpose |
+| --- | --- | --- |
+| `rl/run_train.py` | `d1`, `wd1`, `just_grpo`, `d2`, `opsd`, `gdsd`, … / `block_grpo_*` / `block_memory_*` | Single- or multi-domain training on live HF loaders |
+| `rl/run_multi_train.py` | `r1_*` | **R1**: online block-size bandit + multi-domain rewards (`--use_r1 true --r1_domains …`) |
+| `rl/run_block_r1.py` | `block_r1_*` | **Block-R1**: offline `train.jsonl` with per-row `br1_best_block_size` |
+
+Base algorithms on `run_train.py`:
+
+| `--trainer_type` | Family | Notes |
+| --- | --- | --- |
+| `d1` / `b1_d1` | RL | Token-level clipped GRPO |
+| `wd1` / `b1_wll` | RL | NSR+PSR reweighting |
+| `gdpo` / `b1_gdpo` | RL | Sequence-level clipped ratio |
+| `mdpo` / `b1_mdpo` | RL | Masked-diffusion policy opt. |
+| `stable_drl` / `b1_stable_drl` | RL | SPG / SNIS objective |
+| `espo` / `b1_espo` | RL | Sequence-level ELBO GRPO |
+| `just_grpo` / `b1_just_grpo` | RL | AR rollout + exact AR logp (`beta=0`) |
+| `d2` / `b1_d2` | RL | StepMerge trajectory GRPO |
+| `opsd` / `b1_opsd` | **Self-distillation** | On-policy JSD distillation |
+| `gdsd` / `b1_gdsd` | **Self-distillation** | Guided denoise-score MSE |
+| `b1_<base>` | Block schedule | Dynamic block + `\block` format reward on any base above |
+| `block_grpo_<base>` | Block schedule | Model predicts 1-token block size, then body |
+| `block_memory_<base>` | Block schedule | External learnable memory bank over block sizes |
+
+Supported bases for `d1`, `d2`, `wd1`, `stable_drl`, `opsd`, `gdsd`, `gdpo`, `mdpo`, `espo`, `just_grpo` (and corresponding `b1_*` / `block_r1_*` / `r1_*` aliases where applicable).
+
+**Block-GRPO** (`--trainer_type block_grpo_<base>`): phase-1 size token + phase-2 body. Training (`block_grpo_phase1_mode=auto`) injects a stratified digit from `{1,4,8,16,32,64}` as the first completion token. Eval/infer uses constrained argmax over candidate-digit logits; fallback `--block_grpo_infer_fallback_block_size` (default **8**). Scripts: `reproduce/stable_drl/block_grpo_stable_drl.sh`, `reproduce/just_grpo/block_grpo_just_grpo.sh`, `reproduce/opsd/block_grpo_opsd.sh`, etc.
+
+**Block-Memory** (`--trainer_type block_memory_<base>`): memory bank selects block size; dual loss on bank + base algorithm. Scripts: `reproduce/stable_drl/block_memory_stable_drl.sh`, `reproduce/d2/block_memory_d2.sh`, `reproduce/gdsd/block_memory_gdsd.sh`, etc.
+
+**R1** (`run_multi_train.py`): learns block-size policy online (Q-table / prototypes); no Block-GRPO size-token prompt.
+
+**Block-R1** (`run_block_r1.py`): each JSONL row carries `br1_best_block_size`. Build data with `bash block_r1_dataset.sh`, then e.g. `bash run_block_r1.sh` or `reproduce/just_grpo/block_r1_just_grpo.sh`.
+
+Block-GRPO multi-domain train (`--block_grpo_domains`) covers keys in `DOMAIN_TRAIN_LOADER` (`gsm8k`, `math`, `countdown`, `sudoku`, `kodcode`, `mbpp`, `humaneval`, `mmlu`, `mmlu_pro`, `hellaswag`, `arc_c`, `arc_e`, `gpqa`, `knights_and_knaves`; not `guru`). Single-domain: `--block_grpo_single_domain <key>`. For LLaDA2 / SDAR / TraDo / Dream set `attn_implementation=sdpa`. Block-GRPO typically uses `max_completion_length=257` (or auto-aligned) so the body length divides all candidates.
 
 ### Dynamic block size generation: b1
 
-Beyond these seven RL method families, Block-R1 supports **dynamic-size reasoning blocks** from **b1**.
-
-Scripts prefixed with `b1_`, `block_b1_`, or `r1_b1_` under each method folder implement the dynamic block-size recipe. b1 is orthogonal to the seven algorithm folders and can be composed with them as a block scheduling or reward structure.
+Scripts prefixed with `b1_`, `block_b1_`, or `r1_b1_` under each method folder implement the **b1** dynamic block-size recipe. b1 is orthogonal to the base algorithm and can be composed with RL or self-distillation methods.
 
 The corresponding paper is: *Break the Block: Dynamic-size Reasoning Blocks for Diffusion Large Language Models via Monotonic Entropy Descent with Reinforcement Learning*.
+
+```bash
+bash reproduce/wd1/b1_wd1_countdown.sh
+bash reproduce/just_grpo/b1_just_grpo_sudoku.sh
+bash reproduce/opsd/b1_opsd_gsm8k.sh
+```
 
 
 ## Benchmark Domains and Data
@@ -354,14 +440,15 @@ bash run_block_r1.sh
 You can also pass explicit script paths to override the default list:
 
 ```bash
-bash run_block_r1.sh reproduce/wd1/block_r1_wd1.sh
+bash run_block_r1.sh reproduce/just_grpo/block_r1_just_grpo.sh
+bash run_block_r1.sh reproduce/opsd/block_r1_opsd.sh
 ```
 
 ### 3. Full RL training sweeps
 
-`run_benchmark.sh` sequentially runs a large set of RL for dLLM method training scripts under `reproduce/`.
+`run_benchmark.sh` sequentially runs a large set of method training scripts under `reproduce/`.
 
-It covers d1, GRPO, WD1, GDPO, MDPO, StableDRL, ESPO, and b1.
+It covers d1, GRPO, WD1, GDPO, MDPO, StableDRL, ESPO, JustGRPO, d2, OPSD, GDSD, b1, Block-GRPO, and Block-Memory.
 
 ```bash
 bash run_benchmark.sh
@@ -370,7 +457,8 @@ bash run_benchmark.sh
 You can override the default list by passing script paths:
 
 ```bash
-bash run_benchmark.sh reproduce/d1/r1_d1.sh reproduce/wd1/b1_wd1_math.sh
+bash run_benchmark.sh reproduce/just_grpo/just_grpo_gsm8k.sh reproduce/opsd/opsd_single_domain.sh
+bash run_benchmark.sh reproduce/d2/b1_d2_math.sh reproduce/gdsd/gdsd_multi_domain.sh
 ```
 
 ### 4. Evaluation
@@ -415,16 +503,17 @@ MODEL_PATH
 
 ### 6. b1: dynamic-size block training
 
-Scripts prefixed with `b1_*` apply the **b1** dynamic-size block mechanism on top of an existing RL recipe. They live under `reproduce/<base_method>/b1_<base_method>_<dataset>.sh`, where:
+Scripts prefixed with `b1_*` apply the **b1** dynamic-size block mechanism on top of an existing recipe (RL **or** self-distillation). They live under `reproduce/<base_method>/b1_<base_method>_<dataset>.sh`, where:
 
-- `<base_method>` selects the underlying RL algorithm (e.g. `wd1`, `stable_drl`); the corresponding `--trainer_type` (e.g. `b1_wll` for wd1, `b1_stable_drl` for stable_drl) is set inside each script.
+- `<base_method>` selects the underlying algorithm (e.g. `wd1`, `stable_drl`, `just_grpo`, `d2`, `opsd`, `gdsd`); the corresponding `--trainer_type` is set inside each script.
 - `<dataset>` is one of `countdown`, `gsm8k`, `math`, `sudoku`, `kodcode`, `mbpp`, `humaneval`, `knights_and_knaves`.
 
 Run a single recipe directly:
 
 ```bash
 bash reproduce/wd1/b1_wd1_countdown.sh
-bash reproduce/wd1/b1_wd1_math.sh
+bash reproduce/just_grpo/b1_just_grpo_sudoku.sh
+bash reproduce/opsd/b1_opsd_gsm8k.sh
 ```
 
 Or dispatch a subset through `run_benchmark.sh`:
@@ -438,7 +527,7 @@ Inside a `b1_*` script, the variables you typically edit are:
 ```bash
 MODEL_NAME       # backbone (e.g. GSAI-ML/LLaDA-8B-Instruct)
 DATASET          # one of countdown, gsm8k, math, sudoku, kodcode, mbpp, humaneval, knights_and_knaves
-NUM_ITER         # policy-gradient inner-update iterations
+NUM_ITER         # policy-gradient inner-update iterations (RL methods)
 RUN_NAME         # auto-built as b1_<base_method>_<dataset>
 ```
 
@@ -453,29 +542,27 @@ For example:
 bash sft/run_sft.sh
 ```
 
-Use SFT when the corresponding recipe requires supervised fine-tuning before RL, such as d1.
+Use SFT when the corresponding recipe requires supervised fine-tuning before RL, such as d1 or d2 (`reproduce/d2/d2_SFT_*.sh`).
 
 
 ## Performance
 
-Block-R1 focuses on one-shot evaluation under both backbone and RL checkpoint settings.
-
-The benchmark is supported to report:
+Block-R1 focuses on one-shot evaluation under both backbone and RL checkpoint in a fair and consistent settings for all methods. The benchmark is supported to report:
 
 - Base or instruct backbone performance.
-- Single-domain RL performance.
+- Single-domain RL / self-distillation performance.
 - Multi-domain RL performance.
 - Block-R1 training performance.
-- b1 dynamic block-size performance.
+- b1 / Block-GRPO / Block-Memory performance.
 
-Please refer to the paper for full experimental results.
+Please refer to the paper for detailed experimental results.
 
 
 ## References and Related Resources
 
-This benchmark builds on open-sourced RL algorithms, models, and datasets. **We sincerely thank all the authors listed below for their awesome work**, which makes this benchmark possible. The included methods are:
+This benchmark builds on open-sourced RL algorithms, models, and datasets. **We sincerely thank all the authors listed below for their awesome work**, which makes the codebase possible. The included methods are:
 
-### Methods and Algorithms
+### RL Methods and Algorithms for dLLMs Post-training
 
 - **Diffusion-GRPO / d1**: S. Zhao et al., *d1: Scaling Reasoning in Diffusion Large Language Models via Reinforcement Learning*, NeurIPS 2025.
 - **WD1**: X. Tang et al., *WD1: Weighted Policy Optimization for Reasoning in Diffusion Language Models*, ICLR 2026.
@@ -484,8 +571,15 @@ This benchmark builds on open-sourced RL algorithms, models, and datasets. **We 
 - **SPG**: C. Wang et al., *SPG: Sandwiched Policy Gradient for Masked Diffusion Language Models*, ICLR 2026.
 - **ESPO**: J. Ou et al., *Principled RL for Diffusion LLMs Emerges from a Sequence-Level Perspective*, ICLR 2026.
 - **StableDRL**: J. Zhong et al., *Stabilising Reinforcement Learning for Diffusion Language Models*, arXiv:2603.06743, 2026.
+- **JustGRPO**: Z. Ni et al., *The Flexibility Trap: Rethinking the Value of Arbitrary Order in Diffusion Language Models*, ICML 2026 Best Paper.
+- **d2**: G. Wang et al., *d2: Improving Reasoning in Diffusion Language Models via Trajectory Likelihood Estimation*, ICML 2026.
 
-### Datasets and Cross-domain RL
+### Self-distillation Methods for dLLMs Post-training
+
+- **D-OPSD**: D. Jiang et al., *D-OPSD: On-Policy Self-Distillation for Continuously Tuning Step-Distilled Diffusion Models*, arXiv:2605.05204, 2026.
+- **GDSD**: X. Tang et al., *GDSD: Reinforcement Learning as Guided Denoiser Self-Distillation for Diffusion Language Models*, arXiv:2605.29398, 2026.
+
+### Datasets and Cross-domain RL Evaluation
 
 - **GURU**: Z. Cheng et al., *Revisiting Reinforcement Learning for LLM Reasoning from a Cross-Domain Perspective*, NeurIPS 2025.
 

@@ -32,10 +32,60 @@ except ModuleNotFoundError:
 
 
 # For gsm8k and math500
-def extract_xml_answer(text: str) -> str:
+def extract_xml_answer(text: str) -> str | None:
+    if "<answer>" not in text:
+        return None
     answer = text.split("<answer>")[-1]
-    answer = answer.split("</answer>")[0]
-    return answer.strip()
+    if "</answer>" in answer:
+        answer = answer.split("</answer>")[0]
+    answer = answer.strip()
+    return answer or None
+
+
+def _unwrap_boxed_answer(text: str | None) -> str | None:
+    """Strip ``\\boxed{}`` wrapper (aligns with eval ``parse_*_answers``)."""
+    if text is None:
+        return None
+    text = str(text).strip()
+    if not text:
+        return None
+    try:
+        return remove_boxed(last_boxed_only_string(text))
+    except Exception:
+        pass
+    boxed = re.findall(r"\\boxed\{(.*?)\}", text, re.DOTALL)
+    if boxed:
+        return boxed[-1].strip()
+    return text
+
+
+def _extract_gsm8k_answer(text: str) -> str | None:
+    """Numeric GSM8K answer from XML / ``\\boxed{}`` completion."""
+    raw = extract_xml_answer(text)
+    if not raw or not str(raw).strip():
+        raw = text
+    unboxed = _unwrap_boxed_answer(raw)
+    if unboxed is None:
+        return None
+    numbers = re.findall(r"-?\d+(?:\.\d+)?", unboxed.replace(",", ""))
+    if numbers:
+        return numbers[-1]
+    return unboxed
+
+
+def _extract_math_answer(text: str) -> str | None:
+    """Math-500 answer (aligns with ``parse_math_answers`` / OPSD judge)."""
+    raw = extract_xml_answer(text)
+    if raw:
+        if "\\boxed" in raw:
+            unboxed = _unwrap_boxed_answer(raw)
+            return unboxed.strip() if unboxed else None
+        return str(raw).strip()
+    if "\\boxed" in text:
+        unboxed = _unwrap_boxed_answer(text)
+        if unboxed and "<answer>" not in unboxed:
+            return unboxed.strip()
+    return None
 
 
 # For gsm8k
@@ -44,7 +94,7 @@ def correctness_reward_func(
 ) -> list[float]:
     responses = [completion[0]["content"] for completion in completions]
     q = prompts[0][-1]["content"]
-    extracted_responses = [extract_xml_answer(r) for r in responses]
+    extracted_responses = [_extract_gsm8k_answer(r) for r in responses]
 
     RED = "\033[91m"
     GREEN = "\033[92m"
@@ -69,7 +119,7 @@ def correctness_reward_func(
 def int_reward_func(completions, **kwargs) -> list[float]:
     responses = [completion[0]["content"] for completion in completions]
     extracted_responses = [extract_xml_answer(r) for r in responses]
-    return [0.5 if r.isdigit() else 0.0 for r in extracted_responses]
+    return [0.5 if r and r.isdigit() else 0.0 for r in extracted_responses]
 
 
 def strict_format_reward_func(completions, **kwargs) -> list[float]:
@@ -113,10 +163,30 @@ def reward_len(completions, **kwargs):
 
 
 # For countdown
+def _normalize_countdown_equation(equation: str) -> str:
+    """LaTeX ops → Python; strip trailing ``= target`` if present."""
+    if not equation:
+        return equation
+    equation = (
+        str(equation)
+        .replace(r"\div", "/")
+        .replace(r"\times", "*")
+        .replace(r"\cdot", "*")
+    )
+    equation_match = re.search(r"([0-9+\-*/() ]+)=[0-9. ]+", equation)
+    if equation_match:
+        equation = equation_match.group(1).strip()
+    return equation.strip()
+
+
 def extract_solution(solution_str):
     answer_pattern = r"<answer>(.*?)</answer>"
     matches = re.findall(answer_pattern, solution_str, re.DOTALL)
-    return matches[-1].strip() if matches else None
+    if not matches:
+        return None
+    equation = matches[-1].strip()
+    equation = _unwrap_boxed_answer(equation) or equation
+    return _normalize_countdown_equation(equation)
 
 
 def validate_equation(equation_str, available_numbers):
@@ -323,8 +393,8 @@ def correctness_reward_func_math(
     #         pass
     #     extracted_responses.append(r)
 
-    extracted_responses = [extract_xml_answer(r) for r in responses]
-    answer = [remove_boxed(last_boxed_only_string(a)) for a in answer]
+    extracted_responses = [_extract_math_answer(r) for r in responses]
+    answer = [_unwrap_boxed_answer(a) or a for a in answer]
 
     RED = "\033[91m"
     GREEN = "\033[92m"
@@ -559,10 +629,14 @@ def extract_mc_answer(text: str) -> str:
     """Extract multiple choice answer (A, B, C, D, etc.) from model response."""
     import re
 
-    # Try to find answer in <answer>X</answer> format
-    answer_match = re.search(r"<answer>\s*([A-Ja-j])\s*</answer>", text, re.IGNORECASE)
+    # Try to find answer in <answer>...</answer> (supports ``\\boxed{B}``)
+    answer_match = re.search(r"<answer>(.*?)</answer>", text, re.DOTALL | re.IGNORECASE)
     if answer_match:
-        return answer_match.group(1).upper()
+        answer_text = answer_match.group(1).strip()
+        unboxed = _unwrap_boxed_answer(answer_text) or answer_text
+        letter_match = re.search(r"\b([A-J])\b", unboxed, re.IGNORECASE)
+        if letter_match:
+            return letter_match.group(1).upper()
 
     # Try to find "The answer is X" pattern
     answer_match = re.search(

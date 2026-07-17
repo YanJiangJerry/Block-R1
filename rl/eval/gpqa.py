@@ -3,6 +3,7 @@ import random
 import numpy as np
 import torch
 from datasets import load_dataset
+from rl.eval.eval_protocol import make_eval_subsample_indices
 
 
 # Reuse the same MC system prompt
@@ -35,19 +36,20 @@ class GPQADataset(torch.utils.data.Dataset):
         subsample=-1,
         split="train",
         config_name="gpqa_main",
+        block_grpo_protocol_line=None,
+        eval_seed=None,
     ):
         self.tokenizer = tokenizer
         self.num_examples = num_examples
         self.add_reasoning = add_reasoning
         self.system_prompt = system_prompt
+        self.block_grpo_protocol_line = block_grpo_protocol_line
         self.split = split
         self.config_name = config_name
         self.load_test_dataset()
 
-        self.subsample = (
-            np.random.choice(len(self.dataset), subsample, replace=False)
-            if subsample != -1
-            else np.arange(len(self.dataset))
+        self.subsample = make_eval_subsample_indices(
+            len(self.dataset), subsample, eval_seed
         )
         print(f"Evaluating {len(self.subsample)} GPQA examples")
         assert subsample <= len(
@@ -85,9 +87,13 @@ class GPQADataset(torch.utils.data.Dataset):
         domain_text = f"Domain: {domain}\n\n" if domain else ""
         prompt_text = f"{domain_text}Question: {question}\n\n{formatted_choices}\n\nPlease select the correct answer."
 
-        messages = [
-            {"role": "user", "content": self.system_prompt + "\n\n" + prompt_text}
-        ]
+        from rl.trainers.block_grpo_utils import append_protocol_to_content
+
+        content = append_protocol_to_content(
+            f"{self.system_prompt}\n\n{prompt_text}",
+            getattr(self, "block_grpo_protocol_line", None),
+        )
+        messages = [{"role": "user", "content": content}]
         user_input = self.tokenizer.apply_chat_template(
             messages, add_generation_prompt=True, tokenize=False
         )

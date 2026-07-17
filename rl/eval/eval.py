@@ -1,5 +1,5 @@
-# Only be called during testing evaluation by bash eval_all.sh
-# By default using b1 prompts
+# Final benchmark eval (``start_eval_all.sh`` / ``start_eval_b1.sh``).
+# Pass ``--trainer_type b1_*`` to use ``dynamic_generate`` + ``\\block`` prompts (required for b1).
 import warnings
 
 warnings.simplefilter("ignore")
@@ -26,6 +26,11 @@ import torch
 import torch.distributed as dist
 
 from rl.trainers.dynamic_generate import dynamic_generate
+from rl.eval.eval_protocol import (
+    build_eval_dataset_kwargs,
+    is_b1_trainer_type,
+    resolve_diffusion_steps,
+)
 from rl.eval.generate import generate
 
 # Import datasets
@@ -97,6 +102,61 @@ def cleanup_ddp():
     dist.destroy_process_group()
 
 
+def _generate_batch(
+    model,
+    input_ids,
+    tokenizer,
+    *,
+    steps: int,
+    gen_length: int,
+    block_length: int,
+    temperature: float,
+    cfg_scale: float,
+    remasking: str,
+    use_dynamic_generate: bool,
+):
+    """Benchmark decode: b1 uses ``dynamic_generate``; others use ``generate``."""
+    model.eval()
+    with torch.no_grad():
+        if use_dynamic_generate:
+            out, _ = dynamic_generate(
+                model=model,
+                prompt=input_ids,
+                steps=steps,
+                gen_length=gen_length,
+                temperature=temperature,
+                cfg_scale=cfg_scale,
+                remasking=remasking,
+                tokenizer=tokenizer,
+            )
+            return out
+        try:
+            from rl.llada2_compat import (
+                is_llada2_moe,
+                is_sdar_model,
+                set_llada2_eval_block_length,
+                set_sdar_eval_block_length,
+            )
+
+            if is_llada2_moe(model):
+                set_llada2_eval_block_length(model, int(block_length))
+            elif is_sdar_model(model):
+                set_sdar_eval_block_length(model, int(block_length))
+        except Exception:
+            pass
+        return generate(
+            model,
+            input_ids,
+            tokenizer,
+            steps=steps,
+            gen_length=gen_length,
+            block_length=block_length,
+            temperature=temperature,
+            cfg_scale=cfg_scale,
+            remasking=remasking,
+        )
+
+
 def evaluate(
     model,
     tokenizer,
@@ -106,6 +166,8 @@ def evaluate(
     cfg_scale=0.0,
     steps=128,
     block_length=32,
+    remasking="low_confidence",
+    use_dynamic_generate: bool = False,
     real_time_callback=None,  # New callback for real-time actions
     dataset=None,  # Target dataset name for any dataset-specific handling (e.g. mbpp per-sample generation
 ):
@@ -122,16 +184,6 @@ def evaluate(
         questions = batch["questions"]
         prompts = batch["prompts"]
 
-        # out, _ = dynamic_generate(
-        #     model=model,
-        #     prompt=input_ids,
-        #     steps=steps,
-        #     gen_length=gen_length,
-        #     temperature=temperature,
-        #     cfg_scale=cfg_scale,
-        #     remasking="low_confidence",
-        #     tokenizer=tokenizer,
-        # )
         # For mbpp dataset, generate small batch sample to avoid OOM when batching large code outputs.
         if dataset == "mbpp" and "test_list" in batch:
             sb = 16  # micro-batch size，
@@ -140,7 +192,7 @@ def evaluate(
             for start in range(0, N, sb):
                 end = min(start + sb, N)
                 mini_inputs = input_ids[start:end]
-                out_mini = generate(
+                out_mini = _generate_batch(
                     model,
                     mini_inputs,
                     tokenizer,
@@ -149,7 +201,8 @@ def evaluate(
                     block_length=block_length,
                     temperature=temperature,
                     cfg_scale=cfg_scale,
-                    remasking="low_confidence",
+                    remasking=remasking,
+                    use_dynamic_generate=use_dynamic_generate,
                 )
                 texts = tokenizer.batch_decode(
                     out_mini[:, -gen_length:], skip_special_tokens=False
@@ -160,7 +213,7 @@ def evaluate(
                 except Exception:
                     pass
         else:
-            out = generate(
+            out = _generate_batch(
                 model,
                 input_ids,
                 tokenizer,
@@ -169,7 +222,8 @@ def evaluate(
                 block_length=block_length,
                 temperature=temperature,
                 cfg_scale=cfg_scale,
-                remasking="low_confidence",
+                remasking=remasking,
+                use_dynamic_generate=use_dynamic_generate,
             )
 
             generated_texts = tokenizer.batch_decode(
@@ -185,9 +239,12 @@ def evaluate(
                 "generations": generated_texts[j],
                 "ground_truth": gt_answers[j],
             }
-            # For code generation tasks with test cases (e.g. mbpp), also save the test cases in the results for later evaluation.
             if "test_list" in batch:
                 result["test_list"] = batch["test_list"][j]
+            if "choices" in batch:
+                result["choices"] = batch["choices"][j]
+            if "func_name_pars" in batch:
+                result["func_name_pars"] = batch["func_name_pars"][j]
             example_result.append(result)
 
         all_generations.extend(example_result)
@@ -309,32 +366,32 @@ if __name__ == "__main__":
     parser.add_argument("--checkpoint_path", type=str, default="")
     parser.add_argument("--gen_length", type=int, default=128)
     parser.add_argument("--block_length", type=int, default=32)
-    parser.add_argument("--diffusion_steps", type=int, default=64)
+    parser.add_argument("--diffusion_steps", type=int, default=None)
     parser.add_argument("--add_reasoning", action="store_true")
     parser.add_argument("--dont_save", action="store_true")
     parser.add_argument("--output_dir", type=str, default="results/")
     parser.add_argument("--dont_use_box", action="store_true")
+    parser.add_argument(
+        "--trainer_type",
+        type=str,
+        default="",
+        help="Training method (e.g. b1_wd1, wd1). b1_* enables dynamic_generate + \\block prompts.",
+    )
+    parser.add_argument(
+        "--remasking",
+        type=str,
+        default="low_confidence",
+        help="Remasking strategy (passed to generate / dynamic_generate).",
+    )
     args = parser.parse_args()
 
-    # By default set diffusion steps to half of gen length
-    args.diffusion_steps = args.gen_length // 2
-    # Countdown and Sudoku by default use 256 testing samples generated by d1 papers
-    num_evals = {
-        "gsm8k": -1,
-        "math": -1,
-        "countdown": -1,
-        "mbpp": -1,
-        "humaneval": -1,
-        "sudoku": 256,
-        "kodcode": -1,
-        "mmlu": -1,
-        "mmlu_pro": -1,
-        "hellaswag": -1,
-        "arc_c": -1,
-        "arc_e": -1,
-        "gpqa": -1,
-        "knights_and_knaves": -1,
-    }
+    trainer_type = str(args.trainer_type or "").strip()
+    use_dynamic_generate = is_b1_trainer_type(trainer_type)
+    if use_dynamic_generate and dist.get_rank() == 0:
+        print(f"[eval.py] b1 trainer_type={trainer_type!r} → dynamic_generate + block prompts")
+
+    # By default set diffusion steps to half of gen length (wd1/d1 convention).
+    args.diffusion_steps = resolve_diffusion_steps(args.gen_length, args.diffusion_steps)
 
     ensure_transformers_kwargs()
     device = torch.device(f"cuda:{local_rank}")
@@ -423,9 +480,12 @@ if __name__ == "__main__":
 
     dataset = DATASET_MAP[args.dataset](
         tokenizer,
-        subsample=num_evals[args.dataset],
-        num_examples=args.few_shot,
-        add_reasoning=True,  # prefill the begin of <reasoning> tag for all models
+        **build_eval_dataset_kwargs(
+            args.dataset,
+            num_examples=args.few_shot,
+            for_training=False,
+            trainer_type=trainer_type or None,
+        ),
     )
 
     dataloader = DataLoader(
@@ -480,6 +540,8 @@ if __name__ == "__main__":
             gen_length=args.gen_length,
             block_length=args.block_length,
             steps=args.diffusion_steps,
+            remasking=str(args.remasking or "low_confidence"),
+            use_dynamic_generate=use_dynamic_generate,
             real_time_callback=real_time_callback,
             dataset=args.dataset,
         )
@@ -494,7 +556,9 @@ if __name__ == "__main__":
         f.write(f'  "checkpoint_path": "{args.checkpoint_path}",\n')
         f.write(f'  "gen_length": {args.gen_length},\n')
         f.write(f'  "diffusion_steps": {args.diffusion_steps},\n')
-        f.write(f'  "block_length": {args.block_length}\n')
+        f.write(f'  "block_length": {args.block_length},\n')
+        f.write(f'  "trainer_type": "{trainer_type}",\n')
+        f.write(f'  "use_dynamic_generate": {str(use_dynamic_generate).lower()}\n')
         f.write("}\n")
 
     cleanup_ddp()

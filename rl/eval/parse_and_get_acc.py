@@ -10,7 +10,24 @@ from .parser_helper import is_equiv, remove_boxed, last_boxed_only_string
 
 # Add parent directory to path for importing reward functions
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from reward_func import code_reward, get_code_format_reward
+try:
+    from reward_func import (  # type: ignore
+        code_reward,
+        get_code_format_reward,
+        _extract_gsm8k_answer,
+        _extract_math_answer,
+        _unwrap_boxed_answer,
+        extract_solution,
+    )
+except ModuleNotFoundError:
+    from rl.reward_func import (
+        code_reward,
+        get_code_format_reward,
+        _extract_gsm8k_answer,
+        _extract_math_answer,
+        _unwrap_boxed_answer,
+        extract_solution,
+    )
 
 _TIKTOKEN_ENC = None
 
@@ -85,46 +102,19 @@ def parse_gsm_answers(json_path=None, json_data=None):
         total_effective_tokens += effective_tokens
 
         parsed_answer = None
+        extracted = _extract_gsm8k_answer(raw_generation)
+        if extracted is not None:
+            try:
+                parsed_answer = float(str(extracted).replace(",", ""))
+            except (TypeError, ValueError):
+                parsed_answer = extracted
 
-        boxed_matches = re.findall(r"\\boxed{(.*?)}", raw_generation)
-        if boxed_matches:
-            for boxed_content in boxed_matches:
-                boxed_content = boxed_content.strip()
-                if (
-                    boxed_content
-                    and boxed_content != "..."
-                    and not re.match(r"^\.+$", boxed_content)
-                ):
-                    try:
-                        parsed_answer = float(boxed_content)
-                        break
-                    except ValueError:
-                        numbers = re.findall(r"-?\d+\.?\d*", boxed_content)
-                        if numbers:
-                            try:
-                                parsed_answer = float(numbers[0])
-                                break
-                            except ValueError:
-                                pass
-
-        if parsed_answer is None:
-            answer_match = re.search(
-                r"<answer>(.*?)</answer>", raw_generation, re.DOTALL
-            )
-            if answer_match:
-                answer_text = answer_match.group(1).strip()
-                if answer_text:
-                    try:
-                        parsed_answer = float(answer_text)
-                    except ValueError:
-                        numbers = re.findall(r"-?\d+\.?\d*", answer_text)
-                        if numbers:
-                            try:
-                                parsed_answer = float(numbers[-1])
-                            except ValueError:
-                                pass
-
-        is_correct = parsed_answer is not None and parsed_answer == ground_truth
+        is_correct = False
+        if parsed_answer is not None and ground_truth is not None:
+            try:
+                is_correct = float(parsed_answer) == float(ground_truth)
+            except (TypeError, ValueError):
+                is_correct = parsed_answer == ground_truth
         if is_correct:
             total_correct += 1
 
@@ -169,19 +159,8 @@ def parse_math_answers(json_path=None, json_data=None):
         effective_tokens = count_effective_tokens(raw_generation)
         total_effective_tokens += effective_tokens
 
-        parsed_answer = None
+        parsed_answer = _extract_math_answer(raw_generation)
 
-        try:
-            parsed_answer = remove_boxed(last_boxed_only_string(raw_generation))
-        except:
-            parsed_answer = None
-
-        if not parsed_answer:
-            answer_match = re.search(
-                r"<answer>(.*?)</answer>", raw_generation, re.DOTALL
-            )
-            if answer_match:
-                parsed_answer = answer_match.group(1).strip()
         is_correct = False
         if parsed_answer is not None:
             is_correct = is_equiv(parsed_answer, ground_truth)
@@ -256,7 +235,7 @@ def parse_countdown_answers(json_path=None, json_data=None):
         numbers = []
         target = None
 
-        if isinstance(ground_truth, list) and len(ground_truth) == 2:
+        if isinstance(ground_truth, (list, tuple)) and len(ground_truth) == 2:
             numbers = ground_truth[0]
             target = ground_truth[1]
         else:
@@ -272,30 +251,15 @@ def parse_countdown_answers(json_path=None, json_data=None):
             if target_match:
                 target = int(target_match.group(1))
 
-        equation = ""
-        try:
-            equation = remove_boxed(last_boxed_only_string(generated_text))
-        except:
-            # Try to extract from answer tags
-            answer_match = re.search(
-                r"<answer>(.*?)</answer>", generated_text, re.DOTALL
-            )
-            if answer_match:
-                equation = answer_match.group(1).strip()
-            else:
-                equation = generated_text
-
-        # Replace LaTeX operators with Python operators
-        equation = (
-            equation.replace(r"\div", "/")
-            .replace(r"\times", "*")
-            .replace(r"\cdot", "*")
-        )
-
-        # Check for equation with equals sign and extract only the expression part
-        equation_match = re.search(r"([0-9+\-*/() ]+)=[0-9. ]+", equation)
-        if equation_match:
-            equation = equation_match.group(1).strip()
+        equation = extract_solution(generated_text)
+        if not equation:
+            try:
+                equation = remove_boxed(last_boxed_only_string(generated_text))
+            except Exception:
+                answer_match = re.search(
+                    r"<answer>(.*?)</answer>", generated_text, re.DOTALL
+                )
+                equation = answer_match.group(1).strip() if answer_match else generated_text.strip()
 
         is_correct = False
         result = None
@@ -614,7 +578,7 @@ def extract_mc_answer(response: str) -> str:
     )
     if answer_match:
         answer_text = answer_match.group(1).strip()
-        # Extract letter from answer text
+        answer_text = _unwrap_boxed_answer(answer_text) or answer_text
         letter_match = re.search(r"\b([A-J])\b", answer_text, re.IGNORECASE)
         if letter_match:
             return letter_match.group(1).upper()

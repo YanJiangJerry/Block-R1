@@ -26,17 +26,20 @@
 #SBATCH -o ./logs/%A.output
 #SBATCH -e ./logs/%A.error
 
+_REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$_REPO_ROOT" || exit 1
+
 # ========================= ENVIRONMENT =======================================
 module --ignore_cache load gcc/12.3.0
 # module --ignore_cache load cuda/12.2.0
 # source activate /home/<YOUR_USERNAME>/<YOUR_WORKDIR>/envs/rocm
 
-export PYTHONPATH=/home/<YOUR_USERNAME>/<YOUR_WORKDIR>/dLLM-R1:${PYTHONPATH:-}
+export PYTHONPATH="${_REPO_ROOT}:${_REPO_ROOT}/rl${PYTHONPATH:+:${PYTHONPATH}}"
 export BASE_DATA="${BASE_DATA:-data}"
 # Point HF cache to the location where datasets are actually stored
-export HF_DATASETS_CACHE=/home/<YOUR_USERNAME>/<YOUR_WORKDIR>/dLLM-R1/data/cache_hugg
-export HF_HOME=/home/<YOUR_USERNAME>/<YOUR_WORKDIR>/dLLM-R1/data/cache_hugg
-export HF_HUB_CACHE=/home/<YOUR_USERNAME>/<YOUR_WORKDIR>/dLLM-R1/data/cache_hugg
+export HF_DATASETS_CACHE="${HF_DATASETS_CACHE:-${_REPO_ROOT}/data/cache_hugg}"
+export HF_HOME="${HF_HOME:-${_REPO_ROOT}/data/cache_hugg}"
+export HF_HUB_CACHE="${HF_HUB_CACHE:-${_REPO_ROOT}/data/cache_hugg}"
 
 # ========================= MANUAL CONFIGURATION ==============================
 # 1. Model name / HuggingFace path
@@ -226,4 +229,4 @@ for idx in "${!CKPT_STEPS[@]}"; do
 done
 
 ## Parse accuracy for a specific output directory
-# python3 -m rl.eval.parse_and_get_acc --directory /home/<YOUR_USERNAME>/<YOUR_WORKDIR>/dLLM-R1/test/LLaDA-8B-Instruct_kodcode_wd1_1200
+# python3 -m rl.eval.parse_and_get_acc --directory test/LLaDA-8B-Instruct_kodcode_wd1_1200

@@ -19,7 +19,7 @@ Usage:
     --r1_block_size_candidates "16,32,64,128" \
     ...
 
-  # Guru-only (see reproduce/wd1/r1_wd1_guru.sh):
+  # Guru-only (see run/wd1/r1_wd1_guru.sh):
   #   --use_r1 true --r1_domains guru --trainer_type r1_wd1
 """
 
@@ -68,8 +68,11 @@ try:
         get_arc_e_questions,
         get_gpqa_questions,
         get_knights_and_knaves_questions,
+        normalize_dataset_prompt_to_chat,
         set_random_seed,
         set_trainer_type,
+        set_opsd_prompts,
+        build_opsd_loader_map,
     )
 except ModuleNotFoundError:
     from rl.data_utils import (
@@ -87,21 +90,17 @@ except ModuleNotFoundError:
         get_arc_e_questions,
         get_gpqa_questions,
         get_knights_and_knaves_questions,
+        normalize_dataset_prompt_to_chat,
         set_random_seed,
         set_trainer_type,
+        set_opsd_prompts,
+        build_opsd_loader_map,
     )
 from peft import LoraConfig
 
-_orig_lora_init = LoraConfig.__init__
+from rl.trainers.train_utils import ensure_robust_lora_config_patch
 
-
-def _robust_lora_init(self, *args, **kwargs):
-    valid_params = set(inspect.signature(_orig_lora_init).parameters.keys())
-    clean_kwargs = {k: v for k, v in kwargs.items() if k in valid_params}
-    _orig_lora_init(self, *args, **clean_kwargs)
-
-
-LoraConfig.__init__ = _robust_lora_init
+ensure_robust_lora_config_patch()
 
 import transformers.utils as _transformers_utils
 
@@ -168,7 +167,18 @@ from transformers import (
 from trl import ModelConfig, TrlParser
 
 from rl.trainers.diffu_grpo_config import DiffuGRPOConfig
-from rl.trainers.eval_callback import AccuracyEvalCallback, generate as eval_generate
+from rl.trainers.eval_callback import (
+    _dedupe_and_truncate_generations,
+    _eval_generate,
+    _generation_records_from_batch,
+    _resolve_eval_generation_model,
+    _score_eval_batch,
+)
+from rl.eval.eval_protocol import (
+    TRAINING_EVAL_SUBSAMPLE,
+    build_eval_dataset_kwargs,
+    is_b1_trainer_type,
+)
 from rl.trainers.cross_domain_generate import (
     BlockSizeController,
     create_multi_domain_reward_func,
@@ -193,22 +203,11 @@ from rl.eval.gpqa import GPQADataset
 from rl.eval.knights_and_knaves import KnightsAndKnavesDataset
 
 
-import re
 import pandas as pd
 from accelerate.utils import gather_object
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 from transformers import TrainerCallback
-
-from rl.eval.parse_and_get_acc import (
-    parse_gsm_answers,
-    parse_math_answers,
-    parse_countdown_answers,
-    parse_sudoku_answers,
-    parse_code_answers,
-    parse_mc_answers,
-    parse_knights_knaves_answers,
-)
 
 
 class R1ControllerSaveCallback(TrainerCallback):
@@ -244,7 +243,7 @@ class R1PerDomainEvalCallback(TrainerCallback):
          ``select_block_size_by_embedding`` so the nearest *training* centroid picks Q
          (same zero-shot idea as ``rl.eval.r1_eval``). DSCB still uses the proto branch.
       2. Logs to eval/accuracy/{domain_name} on wandb
-      3. Logs eval/block_size/{domain_name} for the last batch's selected block size
+      3. Prints the evaluated sample count (after distributed dedupe/truncation)
     """
 
     def __init__(
@@ -271,7 +270,7 @@ class R1PerDomainEvalCallback(TrainerCallback):
 
     def on_evaluate(self, args, state, control, **kwargs):
         accelerator = kwargs["accelerator"]
-        model = kwargs["model"]
+        model = _resolve_eval_generation_model(kwargs)
 
         # R1: domain-oracle Q (classic) vs nearest-prototype + Q (adaptive DSCB)
         block_length = self.fallback_block_length
@@ -306,7 +305,6 @@ class R1PerDomainEvalCallback(TrainerCallback):
             gt_answers = batch["answers"]
             questions = batch["questions"]
             prompts = batch["prompts"]
-            test_lists = batch.get("test_list", [None] * len(gt_answers))
 
             # Match R1 training tokenization for embedding routing (DSCB / centroid).
             if (
@@ -360,34 +358,44 @@ class R1PerDomainEvalCallback(TrainerCallback):
                 )
 
             try:
-                from rl.llada2_compat import is_llada2_moe, set_llada2_eval_block_length
+                from rl.llada2_compat import (
+                    is_llada2_moe,
+                    is_sdar_model,
+                    set_llada2_eval_block_length,
+                    set_sdar_eval_block_length,
+                )
 
-                if is_llada2_moe(model):
+                if is_llada2_moe(model) and not is_b1_trainer_type(
+                    str(getattr(args, "trainer_type", "") or "")
+                ):
                     set_llada2_eval_block_length(model, batch_block_length)
+                elif is_sdar_model(model) and not is_b1_trainer_type(
+                    str(getattr(args, "trainer_type", "") or "")
+                ):
+                    set_sdar_eval_block_length(model, batch_block_length)
             except Exception:
                 pass
 
-            with torch.no_grad():
-                out = eval_generate(
-                    model, input_ids, self.tokenizer,
-                    steps=self.steps, gen_length=self.gen_length,
-                    block_length=batch_block_length, temperature=0.0, cfg_scale=0.0,
-                    remasking="low_confidence",
-                    disable_bar=not accelerator.is_main_process,
-                )
+            out = _eval_generate(
+                model,
+                accelerator,
+                input_ids,
+                self.tokenizer,
+                args,
+                steps=self.steps,
+                gen_length=self.gen_length,
+                block_length=batch_block_length,
+                disable_bar=not accelerator.is_main_process,
+            )
 
             generated_texts = self.tokenizer.batch_decode(
                 out[:, -self.gen_length:], skip_special_tokens=False,
             )
-            for j in range(len(gt_answers)):
-                result = {
-                    "question": questions[j],
-                    "prompt_input": prompts[j],
-                    "generations": generated_texts[j],
-                    "ground_truth": gt_answers[j],
-                    "test_list": test_lists[j] if test_lists[j] is not None else "",
-                }
-                all_generations.append(result)
+            all_generations.extend(
+                _generation_records_from_batch(
+                    batch, questions, prompts, gt_answers, generated_texts
+                )
+            )
 
             last_block_logged = batch_block_length
 
@@ -397,42 +405,17 @@ class R1PerDomainEvalCallback(TrainerCallback):
             true_n = len(self.eval_dataset) if self.eval_dataset is not None else 0
             all_generations = _dedupe_and_truncate_generations(all_generations, true_n)
             dataset_cls_name = getattr(self.eval_dataset.__class__, "__name__", "").lower()
-            json_data = {"generations": all_generations}
-            accuracy = 0.0
-            num_correct = None
-            num_total = None
 
             try:
-                if "gsm" in dataset_cls_name:
-                    c, p, _, _ = parse_gsm_answers(json_data=json_data)
-                    accuracy = c / p if p > 0 else 0.0
-                    num_correct, num_total = c, p
-                elif "math" in dataset_cls_name:
-                    c, p, _, _ = parse_math_answers(json_data=json_data)
-                    accuracy = c / p if p > 0 else 0.0
-                    num_correct, num_total = c, p
-                elif "countdown" in dataset_cls_name or "ctd" in dataset_cls_name:
-                    c, p, _, _ = parse_countdown_answers(json_data=json_data)
-                    accuracy = c / p if p > 0 else 0.0
-                    num_correct, num_total = c, p
-                elif "sudoku" in dataset_cls_name:
-                    c, t, _, _ = parse_sudoku_answers(json_data=json_data)
-                    accuracy = c / t if t > 0 else 0.0
-                    num_correct, num_total = c, t
-                elif "mbpp" in dataset_cls_name or "humaneval" in dataset_cls_name or "kodcode" in dataset_cls_name:
-                    c, p, _, _ = parse_code_answers(json_data=json_data)
-                    accuracy = c / p if p > 0 else 0.0
-                    num_correct, num_total = c, p
-                elif any(k in dataset_cls_name for k in ["mmlu", "hellaswag", "arc", "gpqa"]):
-                    c, p, _, _ = parse_mc_answers(json_data=json_data)
-                    accuracy = c / p if p > 0 else 0.0
-                    num_correct, num_total = c, p
-                elif "knights" in dataset_cls_name:
-                    c, p, _, _ = parse_knights_knaves_answers(json_data=json_data)
-                    accuracy = c / p if p > 0 else 0.0
-                    num_correct, num_total = c, p
+                accuracy, num_correct, num_total = _score_eval_batch(
+                    args,
+                    dataset_cls_name,
+                    all_generations,
+                    eval_domain=self.domain_name,
+                )
             except Exception as e:
                 print(f"[R1 Eval] Parsing error for {self.domain_name}: {e}")
+                accuracy, num_correct, num_total = 0.0, None, None
 
             routing_tag = (
                 "proto"
@@ -450,10 +433,13 @@ class R1PerDomainEvalCallback(TrainerCallback):
                     f"({len(all_generations)}/{len(all_generations)})"
                 )
 
-            if args.report_to and "wandb" in args.report_to:
-                wandb.log({
-                    f"eval/accuracy/{self.domain_name}": accuracy,
-                })
+            if args.report_to and "wandb" in args.report_to and wandb.run is not None:
+                from rl.trainers.wandb_utils import log_wandb
+
+                log_wandb(
+                    int(state.global_step),
+                    {f"eval/accuracy/{self.domain_name}": accuracy},
+                )
 
         accelerator.wait_for_everyone()
 
@@ -469,30 +455,6 @@ def _r1_per_domain_eval_callback(domain_name: str, **kwargs):
     # Pass domain_name explicitly — do not also pass domain_name= in **kwargs (duplicate arg).
     kwargs.pop("domain_name", None)
     return cls(domain_name=domain_name, **kwargs)
-
-
-def _dedupe_and_truncate_generations(all_generations: list[dict], target_n: int) -> list[dict]:
-    """
-    R1 eval uses `accelerator.prepare(dataloader)` which can repeat samples to keep even batches across ranks.
-    For accuracy denominators to match the true eval set size, dedupe + truncate after gather.
-    """
-    if target_n <= 0 or not all_generations:
-        return all_generations
-    seen = set()
-    uniq: list[dict] = []
-    for item in all_generations:
-        q = item.get("question", "")
-        gt = item.get("ground_truth", "")
-        key = (q, str(gt))
-        if key in seen:
-            continue
-        seen.add(key)
-        uniq.append(item)
-        if len(uniq) >= target_n:
-            break
-    if len(uniq) < min(target_n, len(all_generations)):
-        return all_generations[:target_n]
-    return uniq
 
 
 DATASET_MAP = {
@@ -512,6 +474,20 @@ DATASET_MAP = {
     "knights_and_knaves": KnightsAndKnavesDataset,
 }
 
+
+def _make_r1_eval_dataset(tokenizer, domain_name: str, grpo_config):
+    """Build held-out eval set with b1 ``\\block`` prompts when applicable."""
+    return DATASET_MAP[domain_name](
+        tokenizer,
+        **build_eval_dataset_kwargs(
+            domain_name,
+            seed=grpo_config.seed,
+            for_training=True,
+            trainer_type=grpo_config.trainer_type,
+        ),
+    )
+
+
 # When training on `guru`, run periodic eval on these benchmarks (in addition to any
 # overlapping domains already in r1_domains). See R1PerDomainEvalCallback.
 GURU_TRAIN_EVAL_DOMAINS = (
@@ -523,22 +499,8 @@ GURU_TRAIN_EVAL_DOMAINS = (
     "humaneval",
     "mbpp",
 )
-SUB_SAMPLE_MAP = {
-    "gsm8k": -1,
-    "math": -1,
-    "countdown": -1,
-    "sudoku": -1,
-    "mbpp": -1,
-    "humaneval": -1,
-    "kodcode": -1,
-    "knights_and_knaves": -1,
-    "mmlu": 500,
-    "mmlu_pro": 500,
-    "hellaswag": 500,
-    "arc_c": 500,
-    "arc_e": 500,
-    "gpqa": 500,
-}
+# In-training eval subsample sizes (shared with ``run_train`` / ``eval_protocol``).
+SUB_SAMPLE_MAP = TRAINING_EVAL_SUBSAMPLE
 
 # Domain -> dataset loader (train split)
 DOMAIN_TRAIN_LOADER = {
@@ -709,35 +671,41 @@ def _guru_reward_oracle_smoke_test(train_set) -> None:
         )
 
 
-def create_multi_domain_dataset(domain_names, seed=42, balance_domains: bool = True):
+def create_multi_domain_dataset(
+    domain_names,
+    seed=42,
+    balance_domains: bool = True,
+    loader_map=None,
+):
     """
     Load and merge training datasets from multiple domains.
 
     Each sample gets a 'domain' field for reward routing and block size selection.
-    HuggingFace's concatenate_datasets automatically fills missing columns with None,
-    so datasets with different schemas are safely merged.
+    Prompts are normalized to chat-message lists before merge so feature schemas align.
+    Missing columns are filled with None when concatenating.
     """
     all_datasets = []
     per_domain_sizes = {}
 
+    loader_map = DOMAIN_TRAIN_LOADER if loader_map is None else loader_map
+
     for domain_name in domain_names:
-        if domain_name not in DOMAIN_TRAIN_LOADER:
+        if domain_name not in loader_map:
             raise ValueError(
                 f"Unknown domain: {domain_name}. "
-                f"Available: {list(DOMAIN_TRAIN_LOADER.keys())}"
+                f"Available: {list(loader_map.keys())}"
             )
 
         if is_main_process():
             print(f"[R1] Loading training data for domain: {domain_name}")
 
-        dataset = DOMAIN_TRAIN_LOADER[domain_name]()
+        dataset = loader_map[domain_name]()
+        dataset = normalize_dataset_prompt_to_chat(dataset)
         dataset = dataset.shuffle(seed=seed)
 
         if domain_name in ["countdown", "sudoku"]:
             dataset = dataset.select(range(0, max(len(dataset) - 500, 1)))
-        elif domain_name == "mbpp":
-            if len(dataset) >= 974:
-                dataset = dataset.select(range(500, 974))
+        # mbpp trains on full KodCode proxy (see DOMAIN_TRAIN_LOADER); no MBPP slice.
         # Guru (HF) — keep full curated split unless GURU_MAX_SAMPLES is set in loader
 
         # Tag each sample with its R1 domain (Guru rows already have guru_* from the loader)
@@ -787,7 +755,7 @@ def main(grpo_config, model_config):
         )
     if not getattr(grpo_config, "use_r1", False):
         raise ValueError(
-            "run_multi_train.py requires --use_r1 true (see reproduce/wd1/r1_wd1_guru.sh)."
+            "run_multi_train.py requires --use_r1 true (see run/wd1/r1_wd1_guru.sh)."
         )
 
     # Parse R1 domains
@@ -801,13 +769,35 @@ def main(grpo_config, model_config):
         print(f"[R1] Domains: {domain_names}")
         print(f"[R1] Trainer type: {grpo_config.trainer_type}")
 
-    # R1 doesn't use B1's \block markers, so use baseline prompt templates.
-    # Extract the underlying RL algorithm from the trainer_type (e.g. r1_wd1 -> wd1)
+    # R1 doesn't use B1's \block markers. For r1_opsd use d-OPSD prompts/loaders.
     base_algo = grpo_config.trainer_type.replace("r1_", "")
-    set_trainer_type(base_algo)
+    is_r1_opsd = "opsd" in str(grpo_config.trainer_type or "").lower()
+    if is_r1_opsd:
+        set_opsd_prompts()
+    else:
+        set_trainer_type(base_algo)
+
+    if "just_grpo" in str(base_algo).lower() and float(getattr(grpo_config, "beta", 0.0) or 0.0) != 0.0:
+        raise ValueError(
+            "r1_just_grpo / just_grpo requires beta=0 (no KL / reference policy). "
+            "Pass --beta 0 (and typically --sync_ref_model false)."
+        )
 
     # Create multi-domain dataset
-    train_set = create_multi_domain_dataset(domain_names, seed=grpo_config.seed, balance_domains=True)
+    if is_r1_opsd:
+        train_set = create_multi_domain_dataset(
+            domain_names,
+            seed=grpo_config.seed,
+            balance_domains=True,
+            loader_map=build_opsd_loader_map(
+                DOMAIN_TRAIN_LOADER,
+                add_ref=bool(getattr(grpo_config, "opsd_add_ref", False)),
+            ),
+        )
+    else:
+        train_set = create_multi_domain_dataset(
+            domain_names, seed=grpo_config.seed, balance_domains=True
+        )
     if len(train_set) == 0:
         raise ValueError(
             "[R1] Training dataset is empty (check domain loaders, GURU_MAX_SAMPLES, or guru rows dropped for empty data_source)."
@@ -912,12 +902,17 @@ def main(grpo_config, model_config):
 
     # Some repos ship config.json without a registered `model_type`, so
     # AutoConfig.from_pretrained fails (e.g. diffusion-reasoning/LLaDA-8B-Instruct-SFT).
-    # Pin specific model repos to known-good revisions to avoid accidental
-    _PINNED_REVISIONS = {
-        "inclusionAI/LLaDA2.1-mini": "bbb5715c881500b34234071e68dbf38c3d657c4e",
-        "inclusionAI/LLaDA2.0-mini": "d23215abc5f5675daf171f6739d0386eab53f712",
-    }
-    _revision = _PINNED_REVISIONS.get(grpo_config.model_path)
+    from rl.hub_revisions import get_hub_revision, revision_from_model_config
+
+    _revision = get_hub_revision(
+        grpo_config.model_path,
+        override=revision_from_model_config(model_config),
+    )
+    if is_main_process() and _revision:
+        print(
+            f"[Hub] model_path={grpo_config.model_path} revision={_revision} "
+            f"(pinned; set HF_HUB_OFFLINE=1 to skip online Hub checks)"
+        )
     try:
         _cfg = AutoConfig.from_pretrained(
             grpo_config.model_path, trust_remote_code=True, revision=_revision
@@ -1041,12 +1036,7 @@ def main(grpo_config, model_config):
 
     for domain_name in domain_names:
         if domain_name in DATASET_MAP:
-            val_dataset = DATASET_MAP[domain_name](
-                tokenizer,
-                subsample=SUB_SAMPLE_MAP.get(domain_name, 100),
-                num_examples=0,
-                add_reasoning=True,
-            )
+            val_dataset = _make_r1_eval_dataset(tokenizer, domain_name, grpo_config)
             eval_callbacks.append(
                 _r1_per_domain_eval_callback(
                     domain_name,
@@ -1067,12 +1057,7 @@ def main(grpo_config, model_config):
         for ed in GURU_TRAIN_EVAL_DOMAINS:
             if ed in eval_domains_added or ed not in DATASET_MAP:
                 continue
-            val_dataset = DATASET_MAP[ed](
-                tokenizer,
-                subsample=SUB_SAMPLE_MAP.get(ed, 100),
-                num_examples=0,
-                add_reasoning=True,
-            )
+            val_dataset = _make_r1_eval_dataset(tokenizer, ed, grpo_config)
             eval_callbacks.append(
                 _r1_per_domain_eval_callback(
                     ed,
@@ -1096,11 +1081,8 @@ def main(grpo_config, model_config):
 
     primary_val_dataset = None
     if primary_eval_domain in DATASET_MAP:
-        primary_val_dataset = DATASET_MAP[primary_eval_domain](
-            tokenizer,
-            subsample=SUB_SAMPLE_MAP.get(primary_eval_domain, 100),
-            num_examples=0,
-            add_reasoning=True,
+        primary_val_dataset = _make_r1_eval_dataset(
+            tokenizer, primary_eval_domain, grpo_config
         )
 
     # Configure LoRA
@@ -1155,6 +1137,9 @@ def main(grpo_config, model_config):
         # Avoid double init if HF Trainer / report_to also starts a W&B run on rank 0.
         if wandb.run is None:
             wandb.init(project=grpo_config.wandb_project, name=grpo_config.run_name)
+        from rl.trainers.wandb_utils import ensure_wandb_step_axis
+
+        ensure_wandb_step_axis()
 
     trainer.train()
 
