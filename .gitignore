@@ -26,6 +26,8 @@ notebook_context*
 MANIFEST.in
 tar
 *.txt
+!requirements_h100.txt
+!requirements_rocm.txt
 *.pdf
 
 # Dataset files
