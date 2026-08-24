@@ -1,3 +1,5 @@
+
+
 <div align="center">
 
 <img src="Logo.png" alt="Block-R1" width="900"/>
@@ -94,6 +96,7 @@ Set data and Hugging Face cache paths:
 export BASE_DATA=/path/to/data
 export HF_HOME=/path/to/hf_cache
 export HF_DATASETS_CACHE=/path/to/hf_cache
+export HF_HUB_CACHE=/path/to/hf_cache
 ```
 
 All scripts support SLURM systems. We recommend using at least 4 GPUs:
