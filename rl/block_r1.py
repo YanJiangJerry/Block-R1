@@ -328,6 +328,11 @@ def _load_train_dataset(domain: str):
         return get_kodcode_light_rl_10k("train")
     if domain == "knights_and_knaves":
         return get_knights_and_knaves_questions("train")
+    if domain == "molecule":
+        from rl.molecule import get_molecule_questions, set_molecule_trainer_type
+
+        set_molecule_trainer_type("wd1")
+        return get_molecule_questions("train")
     raise ValueError(f"Unknown domain: {domain}")
 
 
@@ -473,6 +478,8 @@ def _get_domain_rewards(domain: str) -> _RewardBundle:
         code_reward,
     )
 
+    from rl.molecule import molecule_reward_func
+
     domain_reward_map = {
         "gsm8k": [xmlcount_reward_func, int_reward_func, correctness_reward_func],
         "math": [correctness_reward_func_math, boxed_and_answer_tags_format_reward],
@@ -480,6 +487,7 @@ def _get_domain_rewards(domain: str) -> _RewardBundle:
         "sudoku": [sudoku_reward_func],
         "kodcode": [get_code_format_reward(language="python"), code_reward],
         "knights_and_knaves": [knights_knaves_reward_func],
+        "molecule": [molecule_reward_func],
     }
     if domain not in domain_reward_map:
         raise ValueError(f"Unsupported domain for Block-R1: {domain}")

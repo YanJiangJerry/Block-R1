@@ -201,6 +201,11 @@ from rl.eval.arc_c import ARCCDataset
 from rl.eval.arc_e import ARCEDataset
 from rl.eval.gpqa import GPQADataset
 from rl.eval.knights_and_knaves import KnightsAndKnavesDataset
+from rl.molecule import (
+    MoleculeDataset,
+    get_molecule_questions,
+    molecule_reward_func,
+)
 
 
 import pandas as pd
@@ -472,6 +477,7 @@ DATASET_MAP = {
     "arc_e": ARCEDataset,
     "gpqa": GPQADataset,
     "knights_and_knaves": KnightsAndKnavesDataset,
+    "molecule": MoleculeDataset,
 }
 
 
@@ -518,6 +524,7 @@ DOMAIN_TRAIN_LOADER = {
     "arc_e": lambda: get_arc_e_questions("train"),
     "gpqa": lambda: get_mmlu_questions("auxiliary_train"),
     "knights_and_knaves": lambda: get_knights_and_knaves_questions("train"),
+    "molecule": lambda: get_molecule_questions("train"),
     # Guru (HF): R1 ``domain`` is per coarse skill bucket (guru_math, guru_code, …); reward
     # still uses guru_data_source → rl.eval.guru. Eval benchmarks (gsm8k, …) are not those
     # names — R1PerDomainEvalCallback uses prompt embedding → nearest training centroid + Q.
@@ -544,6 +551,7 @@ DOMAIN_REWARD_MAP = {
     "arc_e": [mc_reward_func],
     "gpqa": [mc_reward_func],
     "knights_and_knaves": [knights_knaves_reward_func],
+    "molecule": [molecule_reward_func],
     "guru": [guru_unified_reward_func],
 }
 

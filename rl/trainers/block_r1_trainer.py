@@ -182,6 +182,15 @@ _BLOCK_R1_REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
     "arc_c": ("prompt", "answer"),
     "arc_e": ("prompt", "answer"),
     "gpqa": ("prompt", "answer"),
+    "molecule": (
+        "prompt",
+        "answer",
+        "instruction",
+        "source_smiles",
+        "molecule_task",
+        "properties",
+        "molecule_dataset",
+    ),
 }
 
 
