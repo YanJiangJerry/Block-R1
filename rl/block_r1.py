@@ -23,6 +23,11 @@ import torch
 import datetime
 
 
+# reward_norm is clamped to [0, 1] by _compute_reward, so a full score is exactly 1.0
+# and a zero exactly 0.0. The epsilon only absorbs a float round-trip through JSON.
+_REWARD_EPS = 1e-9
+
+
 def _safe_name(s: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]+", "-", str(s)).strip("-") or "model"
 
@@ -1183,6 +1188,8 @@ def build_block_r1(args: argparse.Namespace) -> None:
         skipped_no_idx = 0
         skipped_not_a_gt_b = 0
         skipped_missing_reward = 0
+        skipped_student_all_full = 0
+        skipped_teacher_all_zero = 0
 
         tmp_domain_path = os.path.join(multi_train_dir, f"train.{domain}.tmp.jsonl")
         with open(tmp_domain_path, "w", encoding="utf-8") as tmp_f:
@@ -1197,8 +1204,6 @@ def build_block_r1(args: argparse.Namespace) -> None:
                     skipped_no_idx += 1
                     continue
 
-                best_b: Optional[int] = None
-                best_delta = -float("inf")
                 per_av: Dict[int, float] = {}
                 per_bv: Dict[int, float] = {}
                 missing = False
@@ -1209,21 +1214,35 @@ def build_block_r1(args: argparse.Namespace) -> None:
                     if a is None or bb is None:
                         missing = True
                         break
-                    da = float(a)
-                    db = float(bb)
-                    per_av[int(b)] = da
-                    per_bv[int(b)] = db
-                    adv = da - db
-                    if adv > best_delta:
-                        best_delta = adv
-                        best_b = int(b)
-                if missing or best_b is None:
+                    per_av[int(b)] = float(a)
+                    per_bv[int(b)] = float(bb)
+                if missing or not per_av:
                     skipped_missing_reward += 1
                     continue
 
-                if require_a_gt_b and not (best_delta >= 0):
-                    skipped_not_a_gt_b += 1
-                    continue
+                if require_a_gt_b:
+                    if all(v >= 1.0 - _REWARD_EPS for v in per_bv.values()):
+                        # Student is already perfect at every block size: nothing to teach.
+                        skipped_student_all_full += 1
+                        continue
+                    if all(v <= _REWARD_EPS for v in per_av.values()):
+                        # Teacher never solves it: no usable signal at any block size.
+                        skipped_teacher_all_zero += 1
+                        continue
+                    if max(per_av.values()) <= max(per_bv.values()):
+                        # Best teacher score must beat best student score. This is NOT the
+                        # same test as max(teacher - student) > 0: that version can keep a
+                        # sample where the teacher only wins at some block size the student
+                        # happens to be weak at, while the student's own best still beats
+                        # the teacher's best. Such a sample has nothing to teach.
+                        skipped_not_a_gt_b += 1
+                        continue
+
+                # Pick the block size with the largest teacher-minus-student margin;
+                # ties go to the smallest block size, so the choice does not depend on
+                # the order block sizes were passed in.
+                best_b = min(per_av, key=lambda bs: (per_bv[bs] - per_av[bs], int(bs)))
+                best_delta = per_av[best_b] - per_bv[best_b]
 
                 ex = train_ds[oi]
                 rec = _train_row_to_record(dict(ex))
@@ -1257,6 +1276,8 @@ def build_block_r1(args: argparse.Namespace) -> None:
             "skipped_no_orig_idx": skipped_no_idx,
             "skipped_missing_reward": skipped_missing_reward,
             "skipped_not_a_gt_b": skipped_not_a_gt_b,
+            "skipped_student_all_full": skipped_student_all_full,
+            "skipped_teacher_all_zero": skipped_teacher_all_zero,
         }
         stats["total_kept"] += kept
         stats["total_seen"] += seen

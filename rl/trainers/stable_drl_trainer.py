@@ -206,8 +206,14 @@ class StableDRLTrainer(DiffuGRPOTrainer):
                     ds_block_sizes = None
 
             custom_rollout = getattr(self, "_custom_rollout_generate", None)
-            if custom_rollout is not None and bool(
-                getattr(self.args, "use_block_grpo", False)
+            if (
+                custom_rollout is not None
+                and bool(getattr(self.args, "use_block_grpo", False))
+                # The custom rollout generates at one configured block length. When the
+                # dataset carries a block size per sample, taking this path would drop it
+                # and fall back to block_length (32 by default), so leave it to the
+                # grouped branch below.
+                and ds_block_sizes is None
             ):
                 bs = prompt_ids.size(0)
                 prompt_completion_ids = custom_rollout(
