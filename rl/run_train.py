@@ -182,6 +182,8 @@ from rl.trainers.espo_trainer import ESPOTrainer
 from rl.trainers.just_grpo_trainer import JustGRPOTrainer
 from rl.trainers.block_grpo_trainer import get_block_grpo_trainer
 from rl.trainers.block_memory_trainer import get_block_memory_trainer
+from rl.trainers.hiblock_trainer import get_hiblock_trainer
+from rl.cld_objective import cld_is_active
 
 from rl.trainers.cross_domain_generate import create_multi_domain_reward_func
 from rl.run_multi_train import (
@@ -268,12 +270,50 @@ def _init_block_grpo_prompts_and_length(grpo_config) -> None:
     grpo_config.max_completion_length = new_mc
 
 
+def _init_hiblock_prompts_and_length(grpo_config) -> None:
+    """Apply HiBlock prompts before dataset map(); align completion length for candidates."""
+    from rl.trainers.hiblock_utils import (
+        align_max_completion_length,
+        estimate_max_prefix_tokens,
+        parse_candidate_str,
+        set_active_hiblock_candidates,
+    )
+
+    tt = str(getattr(grpo_config, "trainer_type", "") or "").lower()
+    if not tt.startswith("hiblock_"):
+        return
+    set_trainer_type("hiblock")
+    min_prompt_length = int(getattr(grpo_config, "hiblock_min_prompt_length", 0) or 0)
+    single_domain = str(
+        getattr(grpo_config, "hiblock_single_domain", "") or ""
+    ).strip().lower()
+    if min_prompt_length > 0 and single_domain in {"kodcode", "mbpp", "humaneval"}:
+        min_prompt_length = max(min_prompt_length, 1024)
+    current_prompt_length = getattr(grpo_config, "max_prompt_length", None)
+    if (
+        min_prompt_length > 0
+        and current_prompt_length is not None
+        and int(current_prompt_length) < min_prompt_length
+    ):
+        grpo_config.max_prompt_length = min_prompt_length
+    raw = getattr(grpo_config, "hiblock_block_size_candidates", "1,4,8,16,32,64")
+    cands = parse_candidate_str(raw) or [1, 4, 8, 16, 32, 64]
+    set_active_hiblock_candidates(cands)
+    grpo_config.max_completion_length = align_max_completion_length(
+        int(grpo_config.max_completion_length),
+        cands,
+        max_prefix_tokens=estimate_max_prefix_tokens(cands),
+    )
+
+
 def main(grpo_config, model_config):
     # Set seed for reproducibility
     set_random_seed(grpo_config.seed)
     tt_init = str(getattr(grpo_config, "trainer_type", "") or "").lower()
     if tt_init.startswith("block_grpo_"):
         _init_block_grpo_prompts_and_length(grpo_config)
+    elif tt_init.startswith("hiblock_"):
+        _init_hiblock_prompts_and_length(grpo_config)
     elif tt_init.startswith("block_memory_"):
         set_trainer_type(tt_init.replace("block_memory_", "", 1).strip())
     elif "opsd" in tt_init:
@@ -1142,6 +1182,32 @@ def main(grpo_config, model_config):
         )
 
     # ------------------------------------------------------------------
+    # HiBlock: the model predicts a block size before generating the body
+    # trainer_type: hiblock_<base_algo>
+    # ------------------------------------------------------------------
+    elif tt.startswith("hiblock_"):
+        base_algo = tt.replace("hiblock_", "", 1).strip()
+        grpo_config.use_hiblock = True
+        set_trainer_type("hiblock")
+
+        if base_algo in ("just_grpo", "b1_just_grpo") and getattr(grpo_config, "beta", 0.0) != 0.0:
+            raise ValueError(
+                "hiblock_just_grpo requires beta=0 (no KL / reference policy). "
+                "Pass --beta 0 or set beta: 0 in rl/train.yaml."
+            )
+
+        HiBlockTrainerClass = get_hiblock_trainer(base_algo)
+        trainer = HiBlockTrainerClass(
+            args=grpo_config,
+            model=model,
+            processing_class=tokenizer,
+            peft_config=peft_config,
+            reward_funcs=reward_functions,
+            train_dataset=train_set,
+            eval_dataset=val_dataset,
+        )
+
+    # ------------------------------------------------------------------
     # Block-Memory: external learnable memory bank (former Block-GRPO)
     # trainer_type: block_memory_<base_algo>
     # ------------------------------------------------------------------
@@ -1528,6 +1594,16 @@ def main(grpo_config, model_config):
         )
     else:
         raise Exception("Not know trainer type")
+
+    if cld_is_active(grpo_config):
+        from rl.trainers.cld_trainer import enable_cld_on_trainer
+
+        trainer = enable_cld_on_trainer(trainer)
+        if bool(getattr(grpo_config, "cld_kendall_only", False)):
+            from rl.trainers.cld_trainer import run_cld_kendall_only
+
+            run_cld_kendall_only(trainer, grpo_config)
+            return
 
     if is_main_process():
         wandb.init(project=grpo_config.wandb_project, name=grpo_config.run_name)

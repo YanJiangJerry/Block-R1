@@ -58,7 +58,8 @@ Main components:
 - **Reproducible training recipes**
   - Reproduce RL methods (d1, GRPO, WD1, GDPO, MDPO, StableDRL, ESPO, JustGRPO, d2) and most recent self-distillation methods (D-OPSD, GDSD) under `reproduce/`.
 - **Block-size scheduling**
-  - Support **b1**, **Block-GRPO**, **Block-Memory**, online **R1**, and offline **Block-R1** block-size recipes.
+  - Support **b1**, **Block-GRPO**, **Block-Memory**, **HiBlock**, online **R1**, and offline **Block-R1** block-size recipes.
+  - Support **CLD** continual learning over a domain stream (`reproduce/cld/`).
 - **Cross-vendor GPU support**
   - Support both NVIDIA CUDA and AMD ROCm environments.
 

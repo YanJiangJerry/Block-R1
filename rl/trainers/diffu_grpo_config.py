@@ -858,3 +858,345 @@ class DiffuGRPOConfig(TrainingArguments):
         default=None,
         metadata={"help": "Comma-separated domains for multi-domain GDSD."},
     )
+
+    use_hiblock: bool = field(
+        default=False,
+        metadata={
+            "help": "Enable HiBlock: the dLLM outputs a block-size scalar as the first "
+            "completion token (block_length=1), then generates the body with that block size."
+        },
+    )
+    hiblock_teacher_force_size_token: bool = field(
+        default=True,
+        metadata={
+            "help": "During training, teacher-force the first completion token to the "
+            "stratified block size assigned to each GRPO rollout."
+        },
+    )
+    hiblock_infer_fallback_block_size: int = field(
+        default=8,
+        metadata={
+            "help": "At eval / inference, if the 1-token block-size prefix is not a "
+            "recognizable candidate digit, use this block size (snapped to candidates)."
+        },
+    )
+    hiblock_phase1_mode: str = field(
+        default="auto",
+        metadata={
+            "help": "Phase-1 size token selection. auto: teacher-inject stratified "
+            "candidates during training; constrained candidate-logit argmax at eval. "
+            "teacher: always inject stratified tokens when forced sizes are set. "
+            "constrained_logits: always argmax over candidate digit logits. "
+            "diffusion: legacy 1-token diffusion sample + decode."
+        },
+    )
+    hiblock_single_domain: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": "If set, train on this single domain only (overrides multi-domain list). "
+            "Equivalent to HIBLOCK_DOMAINS=<one> with --dataset <same>."
+        },
+    )
+    # Block-Memory: external learnable memory bank.
+    use_block_memory: bool = field(
+        default=False,
+        metadata={
+            "help": "Enable Block-Memory: retrieve block size from a learnable memory bank "
+            "over prompt embeddings (no dLLM size token)."
+        },
+    )
+    hiblock_block_size_candidates: str = field(
+        default="1,4,8,16,32,64",
+        metadata={
+            "help": "Comma-separated block size candidates for HiBlock / Block-Memory. "
+            "HiBlock launch scripts use the safer 4,8,16,32 subset."
+        },
+    )
+    block_memory_block_size_candidates: Optional[str] = field(
+        default=None,
+        metadata={"help": "Block-Memory candidates; defaults to hiblock_block_size_candidates."},
+    )
+    hiblock_lr: float = field(
+        default=0.1,
+        metadata={"help": "EMA learning rate for HiBlock memory updates."},
+    )
+    hiblock_memory_lr: Optional[float] = field(
+        default=None,
+        metadata={
+            "help": "Optimizer learning rate for the HiBlock memory bank parameter group. "
+            "If None, uses the global learning_rate."
+        },
+    )
+    hiblock_memory_weight_decay: float = field(
+        default=0.0,
+        metadata={
+            "help": "Weight decay for HiBlock memory bank parameter group (default: 0)."
+        },
+    )
+    hiblock_exploration_rate: float = field(
+        default=0.1,
+        metadata={"help": "Epsilon-greedy exploration rate for HiBlock selection."},
+    )
+    hiblock_temperature: float = field(
+        default=1.0,
+        metadata={"help": "Softmax temperature for HiBlock energy retrieval."},
+    )
+    hiblock_efficiency_weight: float = field(
+        default=0.3,
+        metadata={
+            "help": "Maximum HiBlock nominal-parallelism bonus. In the recommended "
+            "quality_gated mode this is applied only to task-competitive samples."
+        },
+    )
+    hiblock_efficiency_mode: str = field(
+        default="quality_gated",
+        metadata={
+            "help": "HiBlock reward shaping: quality_gated (recommended), "
+            "legacy_linear, or off."
+        },
+    )
+    hiblock_efficiency_warmup_steps: int = field(
+        default=100,
+        metadata={
+            "help": "Optimizer steps before enabling the HiBlock parallelism bonus."
+        },
+    )
+    hiblock_min_prompt_length: int = field(
+        default=768,
+        metadata={
+            "help": "HiBlock-only lower bound for max_prompt_length. Set 0 to keep the "
+            "global max_prompt_length unchanged."
+        },
+    )
+    hiblock_lambda_z: float = field(
+        default=1.0,
+        metadata={
+            "help": "Reserved compatibility field. The current HiBlock prefix and body "
+            "share the base RL objective; no separate L_z is added."
+        },
+    )
+    hiblock_clip_eps: float = field(
+        default=0.2,
+        metadata={
+            "help": "Reserved compatibility field; there is no separate high-level r(z) "
+            "ratio in the current shared-objective implementation."
+        },
+    )
+    hiblock_group_stratify: bool = field(
+        default=True,
+        metadata={
+            "help": "If True, assign diverse block sizes within each GRPO group "
+            "(approx. without replacement) when possible."
+        },
+    )
+    hiblock_behavior_weight_lambda: float = field(
+        default=0.0,
+        metadata={
+            "help": "Rollout weight w = (1 - lambda) + lambda * pi_old(c|x) / q(c|x) on the surrogate, "
+            "with q = 1/|C| under balanced assignment. 0 keeps the original objective untouched."
+        },
+    )
+    hiblock_behavior_weight_temperature: float = field(
+        default=1.0,
+        metadata={"help": "Softmax temperature of the old block-size policy used for the behaviour weight."},
+    )
+    hiblock_behavior_diagnostics: bool = field(
+        default=False,
+        metadata={"help": "Log old block-size probabilities and per-size advantages even when lambda is 0."},
+    )
+    hiblock_memory_path: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": "Block-Memory: optional path to block_memory_bank.json for initialization."
+        },
+    )
+    block_memory_memory_path: Optional[str] = field(
+        default=None,
+        metadata={"help": "Alias for hiblock_memory_path (Block-Memory bank JSON)."},
+    )
+    hiblock_save_memory: bool = field(
+        default=True,
+        metadata={"help": "Block-Memory: save block_memory_bank.json alongside checkpoints."},
+    )
+    block_memory_save_memory: bool = field(
+        default=True,
+        metadata={"help": "Block-Memory: save block_memory_bank.json alongside checkpoints."},
+    )
+    hiblock_domains: Optional[str] = field(
+        default="gsm8k,math,countdown,sudoku,kodcode,knights_and_knaves",
+        metadata={
+            "help": "Comma-separated domain names for HiBlock / Block-Memory multi-domain training. "
+            "When set and contains >1 domain, training data is mixed with equal per-domain sampling. "
+            "This does NOT use Block-R1 offline block-size labels."
+        },
+    )
+    block_memory_domains: Optional[str] = field(
+        default=None,
+        metadata={"help": "Block-Memory multi-domain list; defaults to hiblock_domains."},
+    )
+    hiblock_balance_domains: bool = field(
+        default=True,
+        metadata={
+            "help": "If True, balance HiBlock multi-domain training by subsampling each domain "
+            "to the minimum domain size before concatenation and shuffle."
+        },
+    )
+    hiblock_eval_domains: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": "Comma-separated domains for in-training eval callbacks. "
+            "If None, uses hiblock_domains when multi-domain training is enabled, "
+            "otherwise falls back to --dataset."
+        },
+    )
+    hiblock_eval_generation_batch_size: int = field(
+        default=8,
+        metadata={
+            "help": "Maximum in-training HiBlock generation batch for LLaDA2. "
+            "Separate from per_device_eval_batch_size to avoid oversized ROCm logits."
+        },
+    )
+
+    use_cld: bool = field(
+        default=False,
+        metadata={"help": "Enable fixed-state position-token trajectory alignment."},
+    )
+    cld_trajectory_alpha: float = field(
+        default=0.5,
+        metadata={
+            "help": "Weight of the token component inside the unified trajectory "
+            "discrepancy: D_traj = alpha * D_token + (1 - alpha) * D_order."
+        },
+    )
+    cld_lambda_trajectory: float = field(
+        default=2.0,
+        metadata={
+            "help": 'Trajectory alignment coefficient in L_total = L_RL_new + cld_lambda_trajectory * D_traj.'
+        },
+    )
+    # Deprecated component coefficients, unset by default. When either is given
+    # it is mapped exactly onto (alpha, lambda_trajectory) by
+    # rl.cld_objective.cld_trajectory_weights, so pre-unification configs and
+    # in-flight runs keep their existing optimisation behaviour.
+    cld_lambda_token: Optional[float] = field(
+        default=None,
+        metadata={
+            "help": "Deprecated: use cld_trajectory_alpha/cld_lambda_trajectory. "
+            "Mapped to lambda_traj=token+order, alpha=token/(token+order)."
+        },
+    )
+    cld_lambda_order: Optional[float] = field(
+        default=None,
+        metadata={
+            "help": "Deprecated: use cld_trajectory_alpha/cld_lambda_trajectory. "
+            "Mapped to lambda_traj=token+order, alpha=token/(token+order)."
+        },
+    )
+    cld_memory_size: int = field(
+        default=256,
+        metadata={"help": "Total memory capacity when cld_memory_per_domain is zero."},
+    )
+    cld_memory_per_domain: int = field(
+        default=0,
+        metadata={
+            "help": "Memory capacity per observed domain. A positive value sets total capacity "
+            "to this value multiplied by the number of observed domains. Zero uses cld_memory_size."
+        },
+    )
+    cld_memory_batch_size: int = field(
+        default=1,
+        metadata={"help": "Historical trajectory records aligned per update."},
+    )
+    cld_capture_batch_size: int = field(default=1, metadata={"help": "Concurrent LLaDA2 capture trajectories."})
+    cld_state_micro_batch_size: int = field(default=1, metadata={"help": "Concurrent same-shape CLD teacher/alignment states."})
+    cld_trajectory_states_per_block: int = field(
+        default=1,
+        metadata={"help": "Real historical diffusion states stored per block."},
+    )
+    cld_states_per_update: int = field(
+        default=1,
+        metadata={"help": "Stored states differentiated per trajectory record/update."},
+    )
+    cld_gradient_checkpointing: bool = field(
+        default=True,
+        metadata={"help": "Recompute auxiliary state forwards during backward to bound VRAM."},
+    )
+    cld_teacher_top_k: int = field(
+        default=32,
+        metadata={"help": "Stored teacher probabilities per position; 0 stores full vocabulary."},
+    )
+    cld_ranking_temperature: float = field(
+        default=0.1,
+        metadata={"help": "Temperature of the logistic position-ranking surrogate."},
+    )
+    cld_max_order_pairs: int = field(
+        default=0,
+        metadata={"help": "Maximum same-block masked pairs per state; 0 uses every pair."},
+    )
+    cld_candidate_multiplier: int = field(
+        default=4,
+        metadata={"help": "Candidate pool multiplier used to find successful trajectories."},
+    )
+    cld_capture_max_candidates: int = field(
+        default=100,
+        metadata={"help": "Maximum fixed candidate rollouts materialized per checkpoint."},
+    )
+    cld_kendall_every_steps: int = field(
+        default=100,
+        metadata={"help": "Log exact normalized Kendall retention at this interval."},
+    )
+    cld_log_gradient_norms: bool = field(
+        default=False,
+        metadata={
+            "help": "Logs cld/grad_norm/{native_rl,token_weighted,order_weighted} at the "
+            "cld_kendall_every_steps cadence. Costs 3 extra backward passes; leave off on VRAM-constrained runs."
+        },
+    )
+    cld_kendall_eval_records_per_domain: int = field(
+        default=1,
+        metadata={"help": "Historical prompts decoded per domain after trainer evaluation."},
+    )
+    cld_memory_temperature: float = field(
+        default=0.0,
+        metadata={"help": "Deterministic temperature used to capture/evaluate trajectories."},
+    )
+    cld_every_steps: int = field(
+        default=1,
+        metadata={"help": "Compute CLD once every this many trainer compute-loss steps."},
+    )
+    cld_capture_only: bool = field(
+        default=False,
+        metadata={
+            "help": "Capture and carry trajectories as usual but drop the alignment term: a "
+            "sequential-RL baseline with measurable S_K. lambda_trajectory=0 also drops the memory."
+        },
+    )
+    cld_memory_seed: int = field(
+        default=42,
+        metadata={"help": "Deterministic old-prompt reservoir/replay seed."},
+    )
+    cld_max_prompt_length: Optional[int] = field(
+        default=None,
+        metadata={"help": "Optional CLD-specific prompt truncation; defaults to max_prompt_length."},
+    )
+    cld_stage_id: Optional[str] = field(
+        default=None,
+        metadata={"help": "CRL-managed stage identity for exact resume semantics."},
+    )
+    cld_memory_path: Optional[str] = field(
+        default=None,
+        metadata={"help": "CRL-managed dcl_memory.json from a prior stage or same-stage resume."},
+    )
+    cld_kendall_only: bool = field(
+        default=False,
+        metadata={
+            "help": "Skip training: load cld_memory_path's old_records (every domain retained "
+            "before this checkpoint's own domain), re-decode each with the loaded model, and "
+            "write the full-average trajectory-retention (S_K) score to cld_kendall_output. "
+            "Used for a post-hoc/backfill S_K computation against an already-trained checkpoint."
+        },
+    )
+    cld_kendall_output: Optional[str] = field(
+        default=None,
+        metadata={"help": "JSON output path for cld_kendall_only."},
+    )
