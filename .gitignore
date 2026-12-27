@@ -27,6 +27,7 @@ MANIFEST.in
 tar
 *.txt
 !requirements_h100.txt
+!requirements_mi355x.txt
 !requirements_rocm.txt
 *.pdf
 

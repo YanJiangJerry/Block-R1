@@ -16,6 +16,9 @@ from typing import Optional
 PINNED_HUB_REVISIONS: dict[str, str] = {
     "inclusionAI/LLaDA2.1-mini": "bbb5715c881500b34234071e68dbf38c3d657c4e",
     "inclusionAI/LLaDA2.0-mini": "d23215abc5f5675daf171f6739d0386eab53f712",
+    # Dotted repo name breaks transformers 4.x remote-code imports; pinning the
+    # revision lets local_remote_code_snapshot load it from the filesystem path.
+    "inclusionAI/LLaDA2.2-flash": "ee56264534721014d8e651293543f6dc3fcb1f9c",
 }
 
 

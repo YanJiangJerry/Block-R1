@@ -87,7 +87,13 @@ Install dependencies for AMD GPUs:
 pip install -r requirements_rocm.txt
 ```
 
-Install only one of the two requirement files above for your machine class. Do not install both in the same environment.
+Install dependencies for AMD MI355X (gfx950, ROCm 7.x):
+
+```bash
+pip install -r requirements_mi355x.txt
+```
+
+Install only one of the requirement files above for your machine class. Do not install more than one in the same environment.
 
 Set data and Hugging Face cache paths:
 
@@ -185,6 +191,7 @@ Block-R1/
 ├── eval_guru.sh
 ├── README.md
 ├── requirements_h100.txt
+├── requirements_mi355x.txt
 ├── requirements_rocm.txt
 ├── data/                              # Store all data and model from Hugging Face
 ├── rl/                                # Main function entry

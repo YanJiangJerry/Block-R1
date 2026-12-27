@@ -413,7 +413,7 @@ def correctness_reward_func_math(
         "-" * 20,
         f"\n{YELLOW}Extracted:{RESET}\n{extracted_responses[0]}",
     )
-    print("✅" if is_equiv(extracted_responses[0], answer[0]) else "❌")
+    print("PASS" if is_equiv(extracted_responses[0], answer[0]) else "FAIL")
 
     return [2.0 if is_equiv(r, a) else 0.0 for r, a in zip(extracted_responses, answer)]
 

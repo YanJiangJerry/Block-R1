@@ -186,7 +186,7 @@ def evaluate(
 
         # For mbpp dataset, generate small batch sample to avoid OOM when batching large code outputs.
         if dataset == "mbpp" and "test_list" in batch:
-            sb = 16  # micro-batch size，
+            sb = 16  # micro-batch size
             generated_texts = []
             N = input_ids.size(0)
             for start in range(0, N, sb):
