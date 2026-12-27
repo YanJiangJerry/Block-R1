@@ -56,10 +56,10 @@ Main components:
 - **Dynamic-size reasoning blocks**
   - Support **b1**, a dynamic block size generation method for diffusion large language models.
 - **Reproducible training recipes**
-  - Reproduce RL methods (d1, GRPO, WD1, GDPO, MDPO, StableDRL, ESPO, JustGRPO, d2) and most recent self-distillation methods (D-OPSD, GDSD) under `reproduce/`.
+  - Reproduce RL methods (d1, GRPO, WD1, GDPO, MDPO, StableDRL, ESPO, JustGRPO, d2) and most recent self-distillation methods (D-OPSD, GDSD) under `scripts/`.
 - **Block-size scheduling**
   - Support **b1**, **Block-GRPO**, **Block-Memory**, **HiBlock**, online **R1**, and offline **Block-R1** block-size recipes.
-  - Support **CLD** continual learning over a domain stream (`reproduce/cld/`).
+  - Support **CLD** continual learning over a domain stream (`scripts/cld/`).
 - **Cross-vendor GPU support**
   - Support both NVIDIA CUDA and AMD ROCm environments.
 
@@ -219,7 +219,7 @@ Block-R1/
 │       ├── dynamic_generate.py        # b1 dynamic generation
 │       ├── eval_callback.py
 │       └── diffu_grpo_config.py
-├── reproduce/
+├── scripts/
 │   ├── d1/ / grpo/ / wd1/ / gdpo/ / mdpo/ / stable_drl/ / espo/
 │   ├── just_grpo/                     # JustGRPO recipes
 │   ├── d2/                            # d2 + optional SFT recipes
@@ -257,26 +257,26 @@ For example, `eval_backbone.sh` loops over a configurable `MODEL_PATHS` array. T
 
 Block-R1 groups training recipes into **RL methods**, **self-distillation methods**, and **block-size scheduling** layers. Self-distillation (OPSD / GDSD) does **not** use a clipped policy-gradient / GRPO reward objective; it distills from on-policy denoising trajectories. RL methods (JustGRPO, d2, d1, WD1, …) optimize reward-weighted policy objectives.
 
-### RL methods (`reproduce/`)
+### RL methods (`scripts/`)
 
 | Directory | Method | Paper / notes |
 | --- | --- | --- |
-| `reproduce/d1/` | d1 / Diffusion-GRPO (+ SFT) | *d1: Scaling Reasoning in Diffusion Large Language Models via Reinforcement Learning* |
-| `reproduce/grpo/` | Diffusion-GRPO | Same paper family as d1, without the SFT stage |
-| `reproduce/wd1/` | WD1 | *WD1: Weighted Policy Optimization for Reasoning in Diffusion Language Models* |
-| `reproduce/gdpo/` | GDPO | *Improving Reasoning for Diffusion Language Models via Group Diffusion Policy Optimization* |
-| `reproduce/mdpo/` | MDPO | *MDPO: Overcoming the Training-Inference Divide of Masked Diffusion Language Models* |
-| `reproduce/stable_drl/` | StableDRL | *Stabilizing Reinforcement Learning for Diffusion Language Models* |
-| `reproduce/espo/` | ESPO | *Principled RL for Diffusion LLMs Emerges from a Sequence-Level Perspective* |
-| `reproduce/just_grpo/` | **JustGRPO** | AR rollout (`block_length=1`) + exact AR logp; requires `--beta 0` |
-| `reproduce/d2/` | **d2** (StepMerge) | N-segment denoising trajectory likelihood; optional SFT scripts `d2_SFT_*.sh` |
+| `scripts/d1/` | d1 / Diffusion-GRPO (+ SFT) | *d1: Scaling Reasoning in Diffusion Large Language Models via Reinforcement Learning* |
+| `scripts/grpo/` | Diffusion-GRPO | Same paper family as d1, without the SFT stage |
+| `scripts/wd1/` | WD1 | *WD1: Weighted Policy Optimization for Reasoning in Diffusion Language Models* |
+| `scripts/gdpo/` | GDPO | *Improving Reasoning for Diffusion Language Models via Group Diffusion Policy Optimization* |
+| `scripts/mdpo/` | MDPO | *MDPO: Overcoming the Training-Inference Divide of Masked Diffusion Language Models* |
+| `scripts/stable_drl/` | StableDRL | *Stabilizing Reinforcement Learning for Diffusion Language Models* |
+| `scripts/espo/` | ESPO | *Principled RL for Diffusion LLMs Emerges from a Sequence-Level Perspective* |
+| `scripts/just_grpo/` | **JustGRPO** | AR rollout (`block_length=1`) + exact AR logp; requires `--beta 0` |
+| `scripts/d2/` | **d2** (StepMerge) | N-segment denoising trajectory likelihood; optional SFT scripts `d2_SFT_*.sh` |
 
 Example RL launches:
 
 ```bash
-bash reproduce/just_grpo/just_grpo_gsm8k.sh
-bash reproduce/d2/b1_d2_gsm8k.sh
-bash reproduce/d2/d2_SFT_gsm8k.sh   # SFT before d2 RL when required
+bash scripts/just_grpo/just_grpo_gsm8k.sh
+bash scripts/d2/b1_d2_gsm8k.sh
+bash scripts/d2/d2_SFT_gsm8k.sh   # SFT before d2 RL when required
 ```
 
 ### Self-distillation methods
@@ -285,15 +285,15 @@ bash reproduce/d2/d2_SFT_gsm8k.sh   # SFT before d2 RL when required
 
 | Directory | `--trainer_type` | What it optimizes | Unlike JustGRPO / d2 / d1 |
 | --- | --- | --- | --- |
-| `reproduce/opsd/` | `opsd` / `b1_opsd` | On-policy trajectory **generalized JSD** between student and teacher denoising distributions | No clipped PG ratio on task reward; uses D-OPSD system prompts (`set_opsd_prompts`) for train and in-loop eval |
-| `reproduce/gdsd/` | `gdsd` / `b1_gdsd` | Guided **denoise-score MSE** with leave-one-out advantages | Score-matching style objective, not sequence-level GRPO |
+| `scripts/opsd/` | `opsd` / `b1_opsd` | On-policy trajectory **generalized JSD** between student and teacher denoising distributions | No clipped PG ratio on task reward; uses D-OPSD system prompts (`set_opsd_prompts`) for train and in-loop eval |
+| `scripts/gdsd/` | `gdsd` / `b1_gdsd` | Guided **denoise-score MSE** with leave-one-out advantages | Score-matching style objective, not sequence-level GRPO |
 
 ```bash
 # Self-distillation (single- or multi-domain)
-bash reproduce/opsd/opsd_single_domain.sh
-bash reproduce/opsd/opsd_multi_domain.sh
-bash reproduce/gdsd/gdsd_single_domain.sh
-bash reproduce/gdsd/gdsd_multi_domain.sh
+bash scripts/opsd/opsd_single_domain.sh
+bash scripts/opsd/opsd_multi_domain.sh
+bash scripts/gdsd/gdsd_single_domain.sh
+bash scripts/gdsd/gdsd_multi_domain.sh
 ```
 
 Prompt / eval notes for self-distillation:
@@ -331,13 +331,13 @@ Base algorithms on `run_train.py`:
 
 Supported bases for `d1`, `d2`, `wd1`, `stable_drl`, `opsd`, `gdsd`, `gdpo`, `mdpo`, `espo`, `just_grpo` (and corresponding `b1_*` / `block_r1_*` / `r1_*` aliases where applicable).
 
-**Block-GRPO** (`--trainer_type block_grpo_<base>`): phase-1 size token + phase-2 body. Training (`block_grpo_phase1_mode=auto`) injects a stratified digit from `{1,4,8,16,32,64}` as the first completion token. Eval/infer uses constrained argmax over candidate-digit logits; fallback `--block_grpo_infer_fallback_block_size` (default **8**). Scripts: `reproduce/stable_drl/block_grpo_stable_drl.sh`, `reproduce/just_grpo/block_grpo_just_grpo.sh`, `reproduce/opsd/block_grpo_opsd.sh`, etc.
+**Block-GRPO** (`--trainer_type block_grpo_<base>`): phase-1 size token + phase-2 body. Training (`block_grpo_phase1_mode=auto`) injects a stratified digit from `{1,4,8,16,32,64}` as the first completion token. Eval/infer uses constrained argmax over candidate-digit logits; fallback `--block_grpo_infer_fallback_block_size` (default **8**). Scripts: `scripts/stable_drl/block_grpo_stable_drl.sh`, `scripts/just_grpo/block_grpo_just_grpo.sh`, `scripts/opsd/block_grpo_opsd.sh`, etc.
 
-**Block-Memory** (`--trainer_type block_memory_<base>`): memory bank selects block size; dual loss on bank + base algorithm. Scripts: `reproduce/stable_drl/block_memory_stable_drl.sh`, `reproduce/d2/block_memory_d2.sh`, `reproduce/gdsd/block_memory_gdsd.sh`, etc.
+**Block-Memory** (`--trainer_type block_memory_<base>`): memory bank selects block size; dual loss on bank + base algorithm. Scripts: `scripts/stable_drl/block_memory_stable_drl.sh`, `scripts/d2/block_memory_d2.sh`, `scripts/gdsd/block_memory_gdsd.sh`, etc.
 
 **R1** (`run_multi_train.py`): learns block-size policy online (Q-table / prototypes); no Block-GRPO size-token prompt.
 
-**Block-R1** (`run_block_r1.py`): each JSONL row carries `br1_best_block_size`. Build data with `bash block_r1_dataset.sh`, then e.g. `bash run_block_r1.sh` or `reproduce/just_grpo/block_r1_just_grpo.sh`.
+**Block-R1** (`run_block_r1.py`): each JSONL row carries `br1_best_block_size`. Build data with `bash block_r1_dataset.sh`, then e.g. `bash run_block_r1.sh` or `scripts/just_grpo/block_r1_just_grpo.sh`.
 
 Block-GRPO multi-domain train (`--block_grpo_domains`) covers keys in `DOMAIN_TRAIN_LOADER` (`gsm8k`, `math`, `countdown`, `sudoku`, `kodcode`, `mbpp`, `humaneval`, `mmlu`, `mmlu_pro`, `hellaswag`, `arc_c`, `arc_e`, `gpqa`, `knights_and_knaves`; not `guru`). Single-domain: `--block_grpo_single_domain <key>`. For LLaDA2 / SDAR / TraDo / Dream set `attn_implementation=sdpa`. Block-GRPO typically uses `max_completion_length=257` (or auto-aligned) so the body length divides all candidates.
 
@@ -348,9 +348,9 @@ Scripts prefixed with `b1_`, `block_b1_`, or `r1_b1_` under each method folder i
 The corresponding paper is: *Break the Block: Dynamic-size Reasoning Blocks for Diffusion Large Language Models via Monotonic Entropy Descent with Reinforcement Learning*.
 
 ```bash
-bash reproduce/wd1/b1_wd1_countdown.sh
-bash reproduce/just_grpo/b1_just_grpo_sudoku.sh
-bash reproduce/opsd/b1_opsd_gsm8k.sh
+bash scripts/wd1/b1_wd1_countdown.sh
+bash scripts/just_grpo/b1_just_grpo_sudoku.sh
+bash scripts/opsd/b1_opsd_gsm8k.sh
 ```
 
 
@@ -384,7 +384,7 @@ knights_and_knaves, hellaswag, mmlu, arc_e, arc_c, mmlu_pro,
 gpqa
 ```
 
-Additionally, GURU-aware training is supported via `reproduce/*/r1_*_guru.sh` and `eval_guru.sh`.
+Additionally, GURU-aware training is supported via `scripts/*/r1_*_guru.sh` and `eval_guru.sh`.
 
 
 ## Block-R1 Dataset
@@ -439,7 +439,7 @@ bash block_r1_dataset.sh
 
 ### 2. Multi-domain RL on Block-R1
 
-`run_block_r1.sh` launches representative Block-R1 multi-domain jobs using method entrypoints under `reproduce/`.
+`run_block_r1.sh` launches representative Block-R1 multi-domain jobs using method entrypoints under `scripts/`.
 
 ```bash
 bash run_block_r1.sh
@@ -448,13 +448,13 @@ bash run_block_r1.sh
 You can also pass explicit script paths to override the default list:
 
 ```bash
-bash run_block_r1.sh reproduce/just_grpo/block_r1_just_grpo.sh
-bash run_block_r1.sh reproduce/opsd/block_r1_opsd.sh
+bash run_block_r1.sh scripts/just_grpo/block_r1_just_grpo.sh
+bash run_block_r1.sh scripts/opsd/block_r1_opsd.sh
 ```
 
 ### 3. Full RL training sweeps
 
-`run_benchmark.sh` sequentially runs a large set of method training scripts under `reproduce/`.
+`run_benchmark.sh` sequentially runs a large set of method training scripts under `scripts/`.
 
 It covers d1, GRPO, WD1, GDPO, MDPO, StableDRL, ESPO, JustGRPO, d2, OPSD, GDSD, b1, Block-GRPO, and Block-Memory.
 
@@ -465,8 +465,8 @@ bash run_benchmark.sh
 You can override the default list by passing script paths:
 
 ```bash
-bash run_benchmark.sh reproduce/just_grpo/just_grpo_gsm8k.sh reproduce/opsd/opsd_single_domain.sh
-bash run_benchmark.sh reproduce/d2/b1_d2_math.sh reproduce/gdsd/gdsd_multi_domain.sh
+bash run_benchmark.sh scripts/just_grpo/just_grpo_gsm8k.sh scripts/opsd/opsd_single_domain.sh
+bash run_benchmark.sh scripts/d2/b1_d2_math.sh scripts/gdsd/gdsd_multi_domain.sh
 ```
 
 ### 4. Evaluation
@@ -511,7 +511,7 @@ MODEL_PATH
 
 ### 6. b1: dynamic-size block training
 
-Scripts prefixed with `b1_*` apply the **b1** dynamic-size block mechanism on top of an existing recipe (RL **or** self-distillation). They live under `reproduce/<base_method>/b1_<base_method>_<dataset>.sh`, where:
+Scripts prefixed with `b1_*` apply the **b1** dynamic-size block mechanism on top of an existing recipe (RL **or** self-distillation). They live under `scripts/<base_method>/b1_<base_method>_<dataset>.sh`, where:
 
 - `<base_method>` selects the underlying algorithm (e.g. `wd1`, `stable_drl`, `just_grpo`, `d2`, `opsd`, `gdsd`); the corresponding `--trainer_type` is set inside each script.
 - `<dataset>` is one of `countdown`, `gsm8k`, `math`, `sudoku`, `kodcode`, `mbpp`, `humaneval`, `knights_and_knaves`.
@@ -519,15 +519,15 @@ Scripts prefixed with `b1_*` apply the **b1** dynamic-size block mechanism on to
 Run a single recipe directly:
 
 ```bash
-bash reproduce/wd1/b1_wd1_countdown.sh
-bash reproduce/just_grpo/b1_just_grpo_sudoku.sh
-bash reproduce/opsd/b1_opsd_gsm8k.sh
+bash scripts/wd1/b1_wd1_countdown.sh
+bash scripts/just_grpo/b1_just_grpo_sudoku.sh
+bash scripts/opsd/b1_opsd_gsm8k.sh
 ```
 
 Or dispatch a subset through `run_benchmark.sh`:
 
 ```bash
-bash run_benchmark.sh reproduce/wd1/b1_wd1_countdown.sh reproduce/wd1/b1_wd1_gsm8k.sh
+bash run_benchmark.sh scripts/wd1/b1_wd1_countdown.sh scripts/wd1/b1_wd1_gsm8k.sh
 ```
 
 Inside a `b1_*` script, the variables you typically edit are:
@@ -550,7 +550,7 @@ For example:
 bash sft/run_sft.sh
 ```
 
-Use SFT when the corresponding recipe requires supervised fine-tuning before RL, such as d1 or d2 (`reproduce/d2/d2_SFT_*.sh`).
+Use SFT when the corresponding recipe requires supervised fine-tuning before RL, such as d1 or d2 (`scripts/d2/d2_SFT_*.sh`).
 
 
 ## Performance

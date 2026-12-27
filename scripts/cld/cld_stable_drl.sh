@@ -16,9 +16,9 @@
 # CLD: trajectory-alignment continual learning on top of a base RL trainer.
 # One invocation trains one stage of a domain stream. Run the stages in order
 # and pass the same CLD_MEMORY_PATH so alignment memory carries across them:
-#   DATASET=knights_and_knaves CLD_STAGE_ID=round-1 bash reproduce/cld/cld_stable_drl.sh
-#   DATASET=math               CLD_STAGE_ID=round-2 bash reproduce/cld/cld_stable_drl.sh
-#   DATASET=kodcode            CLD_STAGE_ID=round-3 bash reproduce/cld/cld_stable_drl.sh
+#   DATASET=knights_and_knaves CLD_STAGE_ID=round-1 bash scripts/cld/cld_stable_drl.sh
+#   DATASET=math               CLD_STAGE_ID=round-2 bash scripts/cld/cld_stable_drl.sh
+#   DATASET=kodcode            CLD_STAGE_ID=round-3 bash scripts/cld/cld_stable_drl.sh
 # Edit #SBATCH for your cluster. Activate conda env before running locally.
 
 set -euo pipefail

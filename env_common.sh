@@ -3,7 +3,7 @@
 # =============================================================================
 # Usage:
 #   _SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-#   source "${_SCRIPT_DIR}/../../env_common.sh"   # from reproduce/<subdir>/
+#   source "${_SCRIPT_DIR}/../../env_common.sh"   # from scripts/<subdir>/
 #   source "${SCRIPT_DIR}/env_common.sh"          # from repo root
 #
 # Sets: REPO_ROOT, PYTHONPATH, BASE_DATA, HF_* cache vars.

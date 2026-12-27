@@ -15,9 +15,9 @@
 
 # CLD on a LLaDA2 backbone with LoRA. One invocation trains one stage of the
 # domain stream; run the stages in order with the same CLD_MEMORY_PATH:
-#   DATASET=knights_and_knaves CLD_STAGE_ID=round-1 bash reproduce/cld/cld_stable_drl_llada2_lora.sh
-#   DATASET=math               CLD_STAGE_ID=round-2 bash reproduce/cld/cld_stable_drl_llada2_lora.sh
-#   DATASET=kodcode            CLD_STAGE_ID=round-3 bash reproduce/cld/cld_stable_drl_llada2_lora.sh
+#   DATASET=knights_and_knaves CLD_STAGE_ID=round-1 bash scripts/cld/cld_stable_drl_llada2_lora.sh
+#   DATASET=math               CLD_STAGE_ID=round-2 bash scripts/cld/cld_stable_drl_llada2_lora.sh
+#   DATASET=kodcode            CLD_STAGE_ID=round-3 bash scripts/cld/cld_stable_drl_llada2_lora.sh
 # Edit #SBATCH for your cluster. Activate conda env before running locally.
 
 set -euo pipefail
