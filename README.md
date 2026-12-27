@@ -14,7 +14,7 @@
 
 ## Overview
 
-**Block-R1** is a benchmark for **multi-domain reinforcement learning with block-based diffusion large language models**, designed to enhance block-based reasoning generation in dLLMs. This codebase contains block-based reasoning datasets and the dynamic block-size generation method **b1**.
+**Block-R1** is a benchmark for **multi-domain reinforcement learning with block-based diffusion large language models**, designed to enhance block-based reasoning generation in dLLMs.
 
 Block-R1 standardises RL training recipes, Block-R1 dataset construction, and evaluation across **reasoning, code, puzzles, and knowledge** domains, where different domains may prefer different block sizes for semi-autoregressive decoding in dLLMs.
 
@@ -23,8 +23,8 @@ Main components:
 - **Multi-domain RL**: Train and compare the latest RL for dLLM algorithms on multiple domains and metrics under one benchmark protocol.
 - **Benchmark coverage**: Diverse domains covering code, maths, puzzles, general knowledge, and advanced reasoning.
 - **Block-R1 dataset construction**: Build block-based training data by comparing a student and a teacher dLLM across different block sizes.
-- **Dynamic block size generation**: Support **b1**, a dynamic-size reasoning block method for dLLMs.
-- **RL methods for dLLMs**: Reproduce multiple RL algorithm families under a unified codebase and consistent evaluation (including JustGRPO).
+- **Dynamic block size generation**: Support **b1** and **HiBlock**, dynamic-size reasoning block methods for dLLMs.
+- **RL methods for dLLMs**: Reproduce multiple RL algorithm families under a unified codebase and consistent evaluation (including JustGRPO and CLD).
 - **Self-distillation methods for dLLMs**: Support D-OPSD and GDSD (trajectory / score distillation, distinct from RL).
 - **Backbone dLLMs**: Support LLaDA, LLaDA 1.5, LLaDA2 mini, Dream, SDAR, and TraDo.
 - **Cross-vendor GPUs**: Support both NVIDIA CUDA and AMD ROCm environments.
@@ -54,11 +54,11 @@ Main components:
 - **Block-based dataset construction**
   - Build block-based training data by comparing model A and model B across different block sizes.
 - **Dynamic-size reasoning blocks**
-  - Support **b1**, a dynamic block size generation method for diffusion large language models.
+  - Support **b1** and **HiBlock**, dynamic block size generation methods for diffusion large language models.
 - **Reproducible training recipes**
   - Reproduce RL methods (d1, GRPO, WD1, GDPO, MDPO, StableDRL, ESPO, JustGRPO, d2) and most recent self-distillation methods (D-OPSD, GDSD) under `scripts/`.
 - **Block-size scheduling**
-  - Support **b1**, **Block-GRPO**, **Block-Memory**, **HiBlock**, online **R1**, and offline **Block-R1** block-size recipes.
+  - Support **b1**, **HiBlock**, online **R1**, and offline **Block-R1** block-size recipes.
   - Support **CLD** continual learning over a domain stream (`scripts/cld/`).
 - **Cross-vendor GPU support**
   - Support both NVIDIA CUDA and AMD ROCm environments.
@@ -166,6 +166,12 @@ Run full RL training sweeps:
 bash run_benchmark.sh
 ```
 
+Run continual RL with CLD:
+
+```bash
+bash scripts/cld/cld_stable_drl.sh
+```
+
 Evaluate backbone or RL checkpoints:
 
 ```bash
@@ -196,7 +202,7 @@ Block-R1/
 ├── data/                              # Store all data and model from Hugging Face
 ├── rl/                                # Main function entry
 │   ├── block_r1.py
-│   ├── run_train.py                   # single-/multi-domain + block_grpo/block_memory
+│   ├── run_train.py                   # single-/multi-domain training entrypoint
 │   ├── run_multi_train.py             # R1 online multi-domain
 │   ├── run_block_r1.py                # Block-R1 offline JSONL
 │   ├── eval/
@@ -212,9 +218,9 @@ Block-R1/
 │       ├── d2_grpo_trainer.py         # d2 StepMerge
 │       ├── opsd_trainer.py            # D-OPSD (self-distillation)
 │       ├── gdsd_trainer.py            # GDSD (self-distillation)
-│       ├── block_grpo_trainer.py      # Block-GRPO size-token scheduling
-│       ├── block_memory_trainer.py    # Block-Memory bank scheduling
 │       ├── block_r1_trainer.py        # Block-R1 offline helpers
+│       ├── hiblock_trainer.py         # HiBlock hierarchical block-size policy
+│       ├── cld_trainer.py             # CLD continual RL
 │       ├── cross_domain_generate.py   # R1 wrappers
 │       ├── dynamic_generate.py        # b1 dynamic generation
 │       ├── eval_callback.py
@@ -224,6 +230,7 @@ Block-R1/
 │   ├── just_grpo/                     # JustGRPO recipes
 │   ├── d2/                            # d2 + optional SFT recipes
 │   ├── opsd/                          # D-OPSD self-distillation
+│   ├── cld/                           # CLD continual RL recipes
 │   └── gdsd/                          # GDSD self-distillation
 ├── logs/
 ├── sft/
@@ -242,8 +249,8 @@ Block-R1 supports 10 dLLM backbone models. All training and evaluation scripts a
 | GSAI-ML / LLaDA v1 | `GSAI-ML/LLaDA-8B-Base` |
 | GSAI-ML / LLaDA v1 | `GSAI-ML/LLaDA-8B-Instruct` |
 | GSAI-ML / LLaDA 1.5 | `GSAI-ML/LLaDA-1.5` |
-| InclusionAI / LLaDA 2 Mini | `inclusionAI/LLaDA2.0-mini` |
-| InclusionAI / LLaDA 2 Mini | `inclusionAI/LLaDA2.1-mini` |
+| InclusionAI / LLaDA 2.0 Mini | `inclusionAI/LLaDA2.0-mini` |
+| InclusionAI / LLaDA 2.1 Mini | `inclusionAI/LLaDA2.1-mini` |
 | Dream-org / Dream v0 | `Dream-org/Dream-v0-Base-7B` |
 | Dream-org / Dream v0 | `Dream-org/Dream-v0-Instruct-7B` |
 | JetLM / SDAR | `JetLM/SDAR-8B-Chat-b32` |
@@ -270,18 +277,18 @@ Block-R1 groups training recipes into **RL methods**, **self-distillation method
 | `scripts/espo/` | ESPO | *Principled RL for Diffusion LLMs Emerges from a Sequence-Level Perspective* |
 | `scripts/just_grpo/` | **JustGRPO** | AR rollout (`block_length=1`) + exact AR logp; requires `--beta 0` |
 | `scripts/d2/` | **d2** (StepMerge) | N-segment denoising trajectory likelihood; optional SFT scripts `d2_SFT_*.sh` |
+| `scripts/cld/` | **CLD** | *Decoding Trajectory Forgetting: Continual Reinforcement Learning for Diffusion Large Language Models via Trajectory Alignment* |
 
 Example RL launches:
 
 ```bash
 bash scripts/just_grpo/just_grpo_gsm8k.sh
-bash scripts/d2/b1_d2_gsm8k.sh
 bash scripts/d2/d2_SFT_gsm8k.sh   # SFT before d2 RL when required
 ```
 
 ### Self-distillation methods
 
-**OPSD** (D-OPSD) and **GDSD** are on-policy **self-distillation** algorithms. They share the same `rl/run_train.py` entrypoint and can compose with b1 / Block-GRPO / Block-Memory / R1, but their loss is distillation-based rather than reward-weighted GRPO:
+**OPSD** (D-OPSD) and **GDSD** are on-policy **self-distillation** algorithms. They share the same `rl/run_train.py` entrypoint and can compose with b1 / HiBlock / R1, but their loss is distillation-based rather than reward-weighted GRPO:
 
 | Directory | `--trainer_type` | What it optimizes | Unlike JustGRPO / d2 / d1 |
 | --- | --- | --- | --- |
@@ -301,13 +308,13 @@ Prompt / eval notes for self-distillation:
 - OPSD replaces GSM/MATH/Countdown/Sudoku system prompts via `rl/data_utils.py` (`OPSD_*` prompts) and `rl/eval/eval_protocol.py` (`resolve_opsd_eval_system_prompt`).
 - GDSD Sudoku eval aligns with the shared Sudoku benchmark prompt; the 256-question Sudoku subset uses `dataset/sudoku_eval_256_indices.json`.
 
-### Trainer types and block methods (CLI)
+### Trainer types (CLI)
 
 Three entrypoints; pick by method family:
 
 | Entry script | `--trainer_type` prefix | Purpose |
 | --- | --- | --- |
-| `rl/run_train.py` | `d1`, `wd1`, `just_grpo`, `d2`, `opsd`, `gdsd`, … / `block_grpo_*` / `block_memory_*` | Single- or multi-domain training on live HF loaders |
+| `rl/run_train.py` | `d1`, `wd1`, `just_grpo`, `d2`, `opsd`, `gdsd`, … / `hiblock_*` | Single- or multi-domain training on live HF loaders |
 | `rl/run_multi_train.py` | `r1_*` | **R1**: online block-size bandit + multi-domain rewards (`--use_r1 true --r1_domains …`) |
 | `rl/run_block_r1.py` | `block_r1_*` | **Block-R1**: offline `train.jsonl` with per-row `br1_best_block_size` |
 
@@ -325,33 +332,41 @@ Base algorithms on `run_train.py`:
 | `d2` / `b1_d2` | RL | StepMerge trajectory GRPO |
 | `opsd` / `b1_opsd` | **Self-distillation** | On-policy JSD distillation |
 | `gdsd` / `b1_gdsd` | **Self-distillation** | Guided denoise-score MSE |
-| `b1_<base>` | Block schedule | Dynamic block + `\block` format reward on any base above |
-| `block_grpo_<base>` | Block schedule | Model predicts 1-token block size, then body |
-| `block_memory_<base>` | Block schedule | External learnable memory bank over block sizes |
 
 Supported bases for `d1`, `d2`, `wd1`, `stable_drl`, `opsd`, `gdsd`, `gdpo`, `mdpo`, `espo`, `just_grpo` (and corresponding `b1_*` / `block_r1_*` / `r1_*` aliases where applicable).
 
-**Block-GRPO** (`--trainer_type block_grpo_<base>`): phase-1 size token + phase-2 body. Training (`block_grpo_phase1_mode=auto`) injects a stratified digit from `{1,4,8,16,32,64}` as the first completion token. Eval/infer uses constrained argmax over candidate-digit logits; fallback `--block_grpo_infer_fallback_block_size` (default **8**). Scripts: `scripts/stable_drl/block_grpo_stable_drl.sh`, `scripts/just_grpo/block_grpo_just_grpo.sh`, `scripts/opsd/block_grpo_opsd.sh`, etc.
-
-**Block-Memory** (`--trainer_type block_memory_<base>`): memory bank selects block size; dual loss on bank + base algorithm. Scripts: `scripts/stable_drl/block_memory_stable_drl.sh`, `scripts/d2/block_memory_d2.sh`, `scripts/gdsd/block_memory_gdsd.sh`, etc.
-
-**R1** (`run_multi_train.py`): learns block-size policy online (Q-table / prototypes); no Block-GRPO size-token prompt.
+**R1** (`run_multi_train.py`): learns block-size policy online (Q-table / prototypes); no size-token prompt.
 
 **Block-R1** (`run_block_r1.py`): each JSONL row carries `br1_best_block_size`. Build data with `bash block_r1_dataset.sh`, then e.g. `bash run_block_r1.sh` or `scripts/just_grpo/block_r1_just_grpo.sh`.
 
-Block-GRPO multi-domain train (`--block_grpo_domains`) covers keys in `DOMAIN_TRAIN_LOADER` (`gsm8k`, `math`, `countdown`, `sudoku`, `kodcode`, `mbpp`, `humaneval`, `mmlu`, `mmlu_pro`, `hellaswag`, `arc_c`, `arc_e`, `gpqa`, `knights_and_knaves`; not `guru`). Single-domain: `--block_grpo_single_domain <key>`. For LLaDA2 / SDAR / TraDo / Dream set `attn_implementation=sdpa`. Block-GRPO typically uses `max_completion_length=257` (or auto-aligned) so the body length divides all candidates.
+**CLD** (`--use_cld true`): continual RL over a stream of domains, adding a trajectory-alignment term on top of a base algorithm so earlier domains are retained. Scripts: `scripts/cld/cld_stable_drl.sh`, `scripts/cld/cld_stable_drl_llada2_lora.sh`.
 
-### Dynamic block size generation: b1
 
-Scripts prefixed with `b1_`, `block_b1_`, or `r1_b1_` under each method folder implement the **b1** dynamic block-size recipe. b1 is orthogonal to the base algorithm and can be composed with RL or self-distillation methods.
+### Block methods
 
-The corresponding paper is: *Break the Block: Dynamic-size Reasoning Blocks for Diffusion Large Language Models via Monotonic Entropy Descent with Reinforcement Learning*.
+Block methods set the generation block size and compose with any base algorithm above.
+
+| `--trainer_type` | Method | Notes |
+| --- | --- | --- |
+| `b1_<base>` | **b1** | Dynamic block + `\block` format reward on any base above |
+| `hiblock_<base>` | **HiBlock** | Hierarchical block-size policy for cross-domain generalisation |
+
+**b1**: scripts prefixed with `b1_`, `block_b1_`, or `r1_b1_` under each method folder implement the b1 dynamic block-size recipe. The corresponding paper is *Break the Block: Dynamic-size Reasoning Blocks for Diffusion Large Language Models via Monotonic Entropy Descent with Reinforcement Learning*.
 
 ```bash
 bash scripts/wd1/b1_wd1_countdown.sh
 bash scripts/just_grpo/b1_just_grpo_sudoku.sh
-bash scripts/opsd/b1_opsd_gsm8k.sh
 ```
+
+**HiBlock**: the model predicts a block size before generating the body, trained to generalise that choice across domains over a candidate set (default `1,4,8,16,32,64`).
+
+```bash
+bash scripts/stable_drl/hiblock_stable_drl.sh
+bash scripts/just_grpo/hiblock_just_grpo.sh
+bash scripts/wd1/hiblock_wd1.sh
+```
+
+HiBlock multi-domain train (`--hiblock_domains`) covers keys in `DOMAIN_TRAIN_LOADER` (`gsm8k`, `math`, `countdown`, `sudoku`, `kodcode`, `mbpp`, `humaneval`, `mmlu`, `mmlu_pro`, `hellaswag`, `arc_c`, `arc_e`, `gpqa`, `knights_and_knaves`; not `guru`). Single-domain: `--hiblock_single_domain <key>`. For LLaDA2 / SDAR / TraDo / Dream set `attn_implementation=sdpa`. HiBlock typically uses `max_completion_length=258` (or auto-aligned) so the body length divides all candidates.
 
 
 ## Benchmark Domains and Data
@@ -456,7 +471,7 @@ bash run_block_r1.sh scripts/opsd/block_r1_opsd.sh
 
 `run_benchmark.sh` sequentially runs a large set of method training scripts under `scripts/`.
 
-It covers d1, GRPO, WD1, GDPO, MDPO, StableDRL, ESPO, JustGRPO, d2, OPSD, GDSD, b1, Block-GRPO, and Block-Memory.
+It covers d1, GRPO, WD1, GDPO, MDPO, StableDRL, ESPO, JustGRPO, d2, OPSD, GDSD, b1, and HiBlock.
 
 ```bash
 bash run_benchmark.sh
@@ -466,7 +481,6 @@ You can override the default list by passing script paths:
 
 ```bash
 bash run_benchmark.sh scripts/just_grpo/just_grpo_gsm8k.sh scripts/opsd/opsd_single_domain.sh
-bash run_benchmark.sh scripts/d2/b1_d2_math.sh scripts/gdsd/gdsd_multi_domain.sh
 ```
 
 ### 4. Evaluation
@@ -521,7 +535,6 @@ Run a single recipe directly:
 ```bash
 bash scripts/wd1/b1_wd1_countdown.sh
 bash scripts/just_grpo/b1_just_grpo_sudoku.sh
-bash scripts/opsd/b1_opsd_gsm8k.sh
 ```
 
 Or dispatch a subset through `run_benchmark.sh`:
@@ -538,6 +551,44 @@ DATASET          # one of countdown, gsm8k, math, sudoku, kodcode, mbpp, humanev
 NUM_ITER         # policy-gradient inner-update iterations (RL methods)
 RUN_NAME         # auto-built as b1_<base_method>_<dataset>
 ```
+
+
+### 7. HiBlock: hierarchical block-size policy
+
+Scripts prefixed with `hiblock_` apply the **HiBlock** recipe, in which the model predicts a block size before generating the body and is trained to generalise that choice across domains. HiBlock composes with the same base algorithms as the other block schedules.
+
+Run a single recipe directly:
+
+```bash
+bash scripts/stable_drl/hiblock_stable_drl.sh
+bash scripts/just_grpo/hiblock_just_grpo.sh
+bash scripts/wd1/hiblock_wd1.sh
+```
+
+Inside a `hiblock_*` script, the variables you typically edit are:
+
+```bash
+MODEL_NAME                  # backbone (e.g. GSAI-ML/LLaDA-8B-Instruct)
+DATASET                     # single-domain dataset key
+HIBLOCK_DOMAINS             # multi-domain training keys
+HIBLOCK_CANDIDATES          # candidate block sizes, default 1,4,8,16,32,64
+HIBLOCK_EFFICIENCY_WEIGHT   # weight on the block-size efficiency term
+HIBLOCK_INFER_FALLBACK      # block size used when inference cannot decide
+```
+
+### 8. CLD: continual RL over a domain stream
+
+**CLD** adds a trajectory-alignment objective on top of a base RL algorithm so that a model trained on a stream of domains retains the earlier ones. Enable it with `--use_cld true`; it is orthogonal to `--trainer_type`.
+
+One invocation trains one stage. Run the stages in order and pass the same `CLD_MEMORY_PATH` so alignment memory carries across them:
+
+```bash
+DATASET=knights_and_knaves CLD_STAGE_ID=round-1 bash scripts/cld/cld_stable_drl.sh
+DATASET=math               CLD_STAGE_ID=round-2 bash scripts/cld/cld_stable_drl.sh
+DATASET=kodcode            CLD_STAGE_ID=round-3 bash scripts/cld/cld_stable_drl.sh
+```
+
+A LLaDA2 backbone with LoRA uses `scripts/cld/cld_stable_drl_llada2_lora.sh` with the same stage pattern.
 
 
 ## SFT
@@ -561,7 +612,7 @@ Block-R1 focuses on one-shot evaluation under both backbone and RL checkpoint in
 - Single-domain RL / self-distillation performance.
 - Multi-domain RL performance.
 - Block-R1 training performance.
-- b1 / Block-GRPO / Block-Memory performance.
+- b1 / HiBlock performance.
 
 Please refer to the paper for detailed experimental results.
 
@@ -581,6 +632,7 @@ This benchmark builds on open-sourced RL algorithms, models, and datasets. **We 
 - **StableDRL**: J. Zhong et al., *Stabilising Reinforcement Learning for Diffusion Language Models*, arXiv:2603.06743, 2026.
 - **JustGRPO**: Z. Ni et al., *The Flexibility Trap: Rethinking the Value of Arbitrary Order in Diffusion Language Models*, ICML 2026 Best Paper.
 - **d2**: G. Wang et al., *d2: Improving Reasoning in Diffusion Language Models via Trajectory Likelihood Estimation*, ICML 2026.
+- **CLD**: Y. Jiang et al., *Decoding Trajectory Forgetting: Continual Reinforcement Learning for Diffusion Large Language Models via Trajectory Alignment*, ICLR 2027.
 
 ### Self-distillation Methods for dLLMs Post-training
 
@@ -594,6 +646,7 @@ This benchmark builds on open-sourced RL algorithms, models, and datasets. **We 
 ### Dynamic-size Generation
 
 - **b1**: Y. Jiang et al., *Break the Block: Dynamic-size Reasoning Blocks for Diffusion Large Language Models via Monotonic Entropy Descent with Reinforcement Learning*, ICML 2026.
+- **HiBlock**: Y. Jiang et al., *HiBlock: Learning Hierarchical Block-Size Policy for Cross-Domain Generalisation in Diffusion Large Language Models*, ICLR 2027.
 
 
 ## Citation
