@@ -121,6 +121,13 @@ EVAL_DATASETS=("humaneval" "kodcode" "mbpp" "knights_and_knaves" "gpqa" "hellasw
 
 # 6. Generation / inference settings
 GEN_LENGTHS=(256)
+HIBLOCK_EVAL="${HIBLOCK_EVAL:-0}"
+HIBLOCK_BLOCK_SIZE_CANDIDATES="${HIBLOCK_BLOCK_SIZE_CANDIDATES:-4,8,16,32,64,128}"
+HIBLOCK_ARGS=""
+if [ "$HIBLOCK_EVAL" = "1" ]; then
+  HIBLOCK_ARGS="--hiblock_eval --hiblock_block_size_candidates $HIBLOCK_BLOCK_SIZE_CANDIDATES"
+  GEN_LENGTHS=(259)
+fi
 block_size=32       # block length for diffusion
 batch_size=64       # reduce if OOM
 
@@ -209,7 +216,7 @@ for idx in "${!CKPT_STEPS[@]}"; do
         --output_dir "$OUTPUT_DIR" \
         --model_path "$MODEL_PATH" \
         ${REVISION:+--revision "$REVISION"} \
-        $CKPT_ARG; then
+        $CKPT_ARG $HIBLOCK_ARGS; then
         echo ">>> Done: train=${TRAIN_DATASET} step=${CKPT_STEP} dataset=${eval_dataset} gen_length=${gen_length}"
       else
         echo "[ERROR] Eval failed: train=${TRAIN_DATASET} step=${CKPT_STEP} dataset=${eval_dataset} gen_length=${gen_length}"

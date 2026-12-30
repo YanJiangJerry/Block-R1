@@ -36,13 +36,19 @@ export WANDB_PROJECT="${WANDB_PROJECT:-cld_stable_drl_llada2_lora}"
 
 # gfx950 bf16 GEMM workaround; harmless on other backends.
 export ROCBLAS_USE_HIPBLASLT="${ROCBLAS_USE_HIPBLASLT:-0}"
+export BLOCKR1_HELDOUT_FRACTION="${BLOCKR1_HELDOUT_FRACTION:-0.1}"
 
 MODEL_NAME="${MODEL_NAME:-inclusionAI/LLaDA2.0-mini}"
 ATTN_IMPL="${ATTN_IMPL:-sdpa}"
 
 DATASET="${DATASET:-knights_and_knaves}"
 CLD_STAGE_ID="${CLD_STAGE_ID:-$DATASET}"
-CLD_MEMORY_PATH="${CLD_MEMORY_PATH:-$BASE_DATA/cld/alignment_memory_llada2.json}"
+INIT_ADAPTER_PATH="${INIT_ADAPTER_PATH:-}"
+if [ -n "$INIT_ADAPTER_PATH" ] && [ -f "$INIT_ADAPTER_PATH/dcl_memory.json" ]; then
+  CLD_MEMORY_PATH="${CLD_MEMORY_PATH:-$INIT_ADAPTER_PATH/dcl_memory.json}"
+else
+  CLD_MEMORY_PATH="${CLD_MEMORY_PATH:-$BASE_DATA/cld/alignment_memory_llada2.json}"
+fi
 mkdir -p "$(dirname "$CLD_MEMORY_PATH")"
 
 BLOCK_LENGTH="${BLOCK_LENGTH:-32}"
@@ -83,6 +89,7 @@ CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}" accelerate launch \
   --use_cld true \
   --cld_stage_id "$CLD_STAGE_ID" \
   --cld_memory_path "$CLD_MEMORY_PATH" \
+  ${INIT_ADAPTER_PATH:+--init_adapter_path "$INIT_ADAPTER_PATH"} \
   --cld_trajectory_alpha "$CLD_TRAJECTORY_ALPHA" \
   --cld_lambda_trajectory "$CLD_LAMBDA_TRAJECTORY" \
   --cld_memory_per_domain "$CLD_MEMORY_PER_DOMAIN" \

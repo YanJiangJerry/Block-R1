@@ -55,6 +55,42 @@ def resolve_opsd_eval_system_prompt(dataset_name: str) -> Optional[str]:
     return None
 
 
+def tokenize_eval_prompts(
+    tokenizer,
+    prompts,
+    *,
+    max_prompt_tokens: Optional[int] = None,
+):
+    """Left-pad and optionally left-truncate eval prompts.
+
+    Longest-pad without a cap (GPQA DNA rows, HumanEval+tests) can blow ROCm
+    LLaDA eager generate. Left truncation keeps the chat generation suffix.
+    Override via ``EVAL_MAX_PROMPT_TOKENS`` (or ``GPQA_MAX_PROMPT_TOKENS``).
+    """
+    import os
+
+    if max_prompt_tokens is None:
+        max_prompt_tokens = int(
+            os.environ.get(
+                "EVAL_MAX_PROMPT_TOKENS",
+                os.environ.get("GPQA_MAX_PROMPT_TOKENS", "768"),
+            )
+        )
+    prev_trunc_side = getattr(tokenizer, "truncation_side", "right")
+    tokenizer.truncation_side = "left"
+    try:
+        return tokenizer(
+            prompts,
+            padding_side="left",
+            return_tensors="pt",
+            padding="longest",
+            truncation=True,
+            max_length=int(max_prompt_tokens),
+        ).input_ids
+    finally:
+        tokenizer.truncation_side = prev_trunc_side
+
+
 def make_eval_subsample_indices(
     n: int, subsample: int, eval_seed: Optional[int] = None
 ):

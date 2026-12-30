@@ -49,7 +49,13 @@ esac
 # One domain per stage; the stream order is set by the caller.
 DATASET="${DATASET:-knights_and_knaves}"
 CLD_STAGE_ID="${CLD_STAGE_ID:-$DATASET}"
-CLD_MEMORY_PATH="${CLD_MEMORY_PATH:-$BASE_DATA/cld/alignment_memory.json}"
+INIT_ADAPTER_PATH="${INIT_ADAPTER_PATH:-}"
+if [ -n "$INIT_ADAPTER_PATH" ] && [ -f "$INIT_ADAPTER_PATH/dcl_memory.json" ]; then
+  CLD_MEMORY_PATH="${CLD_MEMORY_PATH:-$INIT_ADAPTER_PATH/dcl_memory.json}"
+else
+  CLD_MEMORY_PATH="${CLD_MEMORY_PATH:-$BASE_DATA/cld/dcl_memory.json}"
+fi
+BETA="${BETA:-0.0}"
 mkdir -p "$(dirname "$CLD_MEMORY_PATH")"
 
 # Trajectory objective: D_traj = alpha * D_token + (1 - alpha) * D_order,
@@ -57,12 +63,17 @@ mkdir -p "$(dirname "$CLD_MEMORY_PATH")"
 CLD_TRAJECTORY_ALPHA="${CLD_TRAJECTORY_ALPHA:-0.5}"
 CLD_LAMBDA_TRAJECTORY="${CLD_LAMBDA_TRAJECTORY:-1.0}"
 CLD_MEMORY_PER_DOMAIN="${CLD_MEMORY_PER_DOMAIN:-100}"
-CLD_MEMORY_BATCH_SIZE="${CLD_MEMORY_BATCH_SIZE:-4}"
+CLD_MEMORY_BATCH_SIZE="${CLD_MEMORY_BATCH_SIZE:-12}"
 CLD_STATES_PER_UPDATE="${CLD_STATES_PER_UPDATE:-8}"
 CLD_TEACHER_TOP_K="${CLD_TEACHER_TOP_K:-32}"
 CLD_RANKING_TEMPERATURE="${CLD_RANKING_TEMPERATURE:-0.1}"
 CLD_CANDIDATE_MULTIPLIER="${CLD_CANDIDATE_MULTIPLIER:-8}"
 CLD_CAPTURE_MAX_CANDIDATES="${CLD_CAPTURE_MAX_CANDIDATES:-100}"
+
+LEARNING_RATE="${LEARNING_RATE:-3e-7}"
+MAX_STEPS="${MAX_STEPS:-1000}"
+export BLOCKR1_DISABLE_4BIT="${BLOCKR1_DISABLE_4BIT:-1}"
+export BLOCKR1_HELDOUT_FRACTION="${BLOCKR1_HELDOUT_FRACTION:-0.1}"
 
 PER_DEVICE_TRAIN_BS="${PER_DEVICE_TRAIN_BS:-12}"
 PER_DEVICE_EVAL_BS="${PER_DEVICE_EVAL_BS:-12}"
@@ -82,8 +93,10 @@ CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}" accelerate launch \
   --attn_implementation "$ATTN_IMPL" \
   --dataset "$DATASET" \
   --trainer_type stable_drl \
+  --beta "$BETA" \
   --use_cld true \
   --cld_stage_id "$CLD_STAGE_ID" \
+  ${INIT_ADAPTER_PATH:+--init_adapter_path "$INIT_ADAPTER_PATH"} \
   --cld_memory_path "$CLD_MEMORY_PATH" \
   --cld_trajectory_alpha "$CLD_TRAJECTORY_ALPHA" \
   --cld_lambda_trajectory "$CLD_LAMBDA_TRAJECTORY" \
@@ -94,6 +107,8 @@ CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}" accelerate launch \
   --cld_ranking_temperature "$CLD_RANKING_TEMPERATURE" \
   --cld_candidate_multiplier "$CLD_CANDIDATE_MULTIPLIER" \
   --cld_capture_max_candidates "$CLD_CAPTURE_MAX_CANDIDATES" \
+  --learning_rate "$LEARNING_RATE" \
+  --max_steps "$MAX_STEPS" \
   --cld_gradient_checkpointing true \
   --per_device_train_batch_size "$PER_DEVICE_TRAIN_BS" \
   --per_device_eval_batch_size "$PER_DEVICE_EVAL_BS" \

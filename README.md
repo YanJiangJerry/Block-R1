@@ -81,7 +81,7 @@ Install dependencies for NVIDIA GPUs:
 pip install -r requirements_h100.txt
 ```
 
-Install dependencies for AMD GPUs:
+Install dependencies for AMD MI300X (gfx942, ROCm 6.x):
 
 ```bash
 pip install -r requirements_rocm.txt
@@ -123,7 +123,7 @@ The models and datasets can be downloaded via Hugging Face using the links in th
 Clone the repository:
 
 ```bash
-git clone https://anonymous.4open.science/r/Block-R1-2026/
+git clone https://github.com/YanJiangJerry/Block-R1.git
 cd Block-R1
 ```
 
@@ -136,8 +136,11 @@ source .venv/bin/activate
 # NVIDIA
 pip install -r requirements_h100.txt
 
-# or AMD ROCm
+# or AMD MI300X (ROCm 6.x)
 pip install -r requirements_rocm.txt
+
+# or AMD MI355X (ROCm 7.x)
+pip install -r requirements_mi355x.txt
 ```
 
 Set your paths:
@@ -275,9 +278,9 @@ Block-R1 groups training recipes into **RL methods**, **self-distillation method
 | `scripts/mdpo/` | MDPO | *MDPO: Overcoming the Training-Inference Divide of Masked Diffusion Language Models* |
 | `scripts/stable_drl/` | StableDRL | *Stabilizing Reinforcement Learning for Diffusion Language Models* |
 | `scripts/espo/` | ESPO | *Principled RL for Diffusion LLMs Emerges from a Sequence-Level Perspective* |
-| `scripts/just_grpo/` | **JustGRPO** | AR rollout (`block_length=1`) + exact AR logp; requires `--beta 0` |
-| `scripts/d2/` | **d2** (StepMerge) | N-segment denoising trajectory likelihood; optional SFT scripts `d2_SFT_*.sh` |
-| `scripts/cld/` | **CLD** | *Decoding Trajectory Forgetting: Continual Reinforcement Learning for Diffusion Large Language Models via Trajectory Alignment* |
+| `scripts/just_grpo/` | JustGRPO | AR rollout (`block_length=1`) + exact AR logp; requires `--beta 0` |
+| `scripts/d2/` | d2 (StepMerge) | N-segment denoising trajectory likelihood; optional SFT scripts `d2_SFT_*.sh` |
+| `scripts/cld/` | CLD | *Decoding Trajectory Forgetting: Continual Reinforcement Learning for Diffusion Large Language Models via Trajectory Alignment* |
 
 Example RL launches:
 
@@ -366,7 +369,7 @@ bash scripts/just_grpo/hiblock_just_grpo.sh
 bash scripts/wd1/hiblock_wd1.sh
 ```
 
-HiBlock multi-domain train (`--hiblock_domains`) covers keys in `DOMAIN_TRAIN_LOADER` (`gsm8k`, `math`, `countdown`, `sudoku`, `kodcode`, `mbpp`, `humaneval`, `mmlu`, `mmlu_pro`, `hellaswag`, `arc_c`, `arc_e`, `gpqa`, `knights_and_knaves`; not `guru`). Single-domain: `--hiblock_single_domain <key>`. For LLaDA2 / SDAR / TraDo / Dream set `attn_implementation=sdpa`. HiBlock typically uses `max_completion_length=258` (or auto-aligned) so the body length divides all candidates.
+HiBlock multi-domain train (`--hiblock_domains`) covers keys in `DOMAIN_TRAIN_LOADER` (`gsm8k`, `math`, `countdown`, `sudoku`, `kodcode`, `mbpp`, `humaneval`, `mmlu`, `mmlu_pro`, `hellaswag`, `arc_c`, `arc_e`, `gpqa`, `knights_and_knaves`; not `guru`). Single-domain: `--hiblock_single_domain <key>`. For LLaDA2 / SDAR / TraDo / Dream set `attn_implementation=sdpa`. HiBlock uses `max_completion_length=259` (or auto-aligned) so the body left after the size prefix divides all candidates.
 
 
 ## Benchmark Domains and Data
@@ -571,22 +574,42 @@ Inside a `hiblock_*` script, the variables you typically edit are:
 MODEL_NAME                  # backbone (e.g. GSAI-ML/LLaDA-8B-Instruct)
 DATASET                     # single-domain dataset key
 HIBLOCK_DOMAINS             # multi-domain training keys
-HIBLOCK_CANDIDATES          # candidate block sizes, default 1,4,8,16,32,64
+HIBLOCK_CANDIDATES          # candidate block sizes, default 4,8,16,32,64,128
 HIBLOCK_EFFICIENCY_WEIGHT   # weight on the block-size efficiency term
 HIBLOCK_INFER_FALLBACK      # block size used when inference cannot decide
+HIBLOCK_LEAVE_OUT           # drop one domain from training, keep selection on the rest
+```
+
+Ten percent of each training domain is held out for the accuracy logged every `eval_steps`, which is what checkpoint selection reads. This applies to every method in the repo. The held-out rows are removed from the training split, so the two never overlap, and no benchmark test set feeds checkpoint selection. Set `BLOCKR1_HELDOUT_FRACTION` to change the fraction, or `0` to train on the full split and fall back to the benchmark set for the logged accuracy.
+
+Checkpoints are written every `save_steps` and none is promoted automatically: pick the step with the best held-out accuracy from the training log and pass that directory to the next stage. `load_best_model_at_end` is deliberately left off because it is incompatible with exact resume.
+
+Test a HiBlock checkpoint with the same two-phase decode it was trained under, otherwise the block size falls back to a fixed `block_size`:
+
+```bash
+HIBLOCK_EVAL=1 bash eval_backbone.sh
 ```
 
 ### 8. CLD: continual RL over a domain stream
 
 **CLD** adds a trajectory-alignment objective on top of a base RL algorithm so that a model trained on a stream of domains retains the earlier ones. Enable it with `--use_cld true`; it is orthogonal to `--trainer_type`.
 
-One invocation trains one stage. Run the stages in order and pass the same `CLD_MEMORY_PATH` so alignment memory carries across them:
+One invocation trains one stage. Run the stages in order and warm start each stage from the adapter the previous one selected; the alignment memory written beside that checkpoint is loaded with it. `MODEL_NAME` always stays the base model: pointing it at a checkpoint would load the adapter and then have PEFT overwrite it with a freshly initialised one.
 
 ```bash
-DATASET=knights_and_knaves CLD_STAGE_ID=round-1 bash scripts/cld/cld_stable_drl.sh
-DATASET=math               CLD_STAGE_ID=round-2 bash scripts/cld/cld_stable_drl.sh
-DATASET=kodcode            CLD_STAGE_ID=round-3 bash scripts/cld/cld_stable_drl.sh
+DATASET=knights_and_knaves CLD_STAGE_ID=round-1 \
+  bash scripts/cld/cld_stable_drl.sh
+DATASET=math CLD_STAGE_ID=round-2 \
+  INIT_ADAPTER_PATH=checkpoints/<run_name>/round-1/<model>/checkpoint-<best> \
+  bash scripts/cld/cld_stable_drl.sh
+DATASET=kodcode CLD_STAGE_ID=round-3 \
+  INIT_ADAPTER_PATH=checkpoints/<run_name>/round-2/<model>/checkpoint-<best> \
+  bash scripts/cld/cld_stable_drl.sh
 ```
+
+Pick `<best>` from the held-out validation accuracy logged every `eval_steps`. Every checkpoint carries the `dcl_memory.json` written at that step, and `INIT_ADAPTER_PATH` loads that file, so the weights and the memory always come from the same step. Set `CLD_MEMORY_PATH` only to override that pairing.
+
+A missing `CLD_MEMORY_PATH` starts the stage with empty memory instead of failing, so check the file after round 1.
 
 A LLaDA2 backbone with LoRA uses `scripts/cld/cld_stable_drl_llada2_lora.sh` with the same stage pattern.
 
@@ -609,12 +632,12 @@ Use SFT when the corresponding recipe requires supervised fine-tuning before RL,
 Block-R1 focuses on one-shot evaluation under both backbone and RL checkpoint in a fair and consistent settings for all methods. The benchmark is supported to report:
 
 - Base or instruct backbone performance.
-- Single-domain RL / self-distillation performance.
+- Single-domain RL performance.
 - Multi-domain RL performance.
 - Block-R1 training performance.
 - b1 / HiBlock performance.
 
-Please refer to the paper for detailed experimental results.
+Please refer to the corresponding paper for detailed experimental results.
 
 
 ## References and Related Resources

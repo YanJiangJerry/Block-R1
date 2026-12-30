@@ -320,6 +320,7 @@ class _CLDMemorySaveCallback(TrainerCallback):
 
     def on_train_end(self, args, state, control, **kwargs):
         self.trainer.cld_save_memory(Path(str(args.output_dir)), refresh=True)
+        self.trainer.cld_export_memory(getattr(args, "cld_memory_path", None))
         return control
 
     def on_evaluate(self, args, state, control, **kwargs):
@@ -474,9 +475,17 @@ class CLDMixin:
             self._cld_refresh_current_memory()
         if not self.is_world_process_zero():
             return
-        target_dir = Path(directory)
-        target_dir.mkdir(parents=True, exist_ok=True)
-        target = target_dir / CLD_MEMORY_NAME
+        self._cld_write_memory(Path(directory) / CLD_MEMORY_NAME)
+
+    def cld_export_memory(self, path: Optional[str]) -> None:
+        if not self._cld_enabled or not str(path or "").strip():
+            return
+        if not self.is_world_process_zero():
+            return
+        self._cld_write_memory(Path(str(path)).expanduser())
+
+    def _cld_write_memory(self, target: Path) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
         temporary = target.with_suffix(target.suffix + ".tmp")
         temporary.write_text(
             json.dumps(self._cld_memory_payload(), indent=2, sort_keys=True) + "\n",
@@ -1084,8 +1093,8 @@ def run_cld_kendall_only(trainer, grpo_config) -> dict[str, Any]:
     onto ``trainer`` (the checkpoint under evaluation), and reports the full
     per-domain and overall average of ``normalized_kendall_similarity``
     between each record's stored historical order and the freshly re-decoded
-    order -- i.e. the paper's S_K metric. Unlike the periodic in-training
-    diagnostic (``cld_kendall_eval_records_per_domain``, default 1 record),
+    order. Unlike the periodic in-training diagnostic
+    (``cld_kendall_eval_records_per_domain``, default 1 record),
     this always averages over every retained record for an exact figure.
 
     Call sites invoke this instead of ``trainer.train()`` when

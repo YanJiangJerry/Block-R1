@@ -1183,6 +1183,16 @@ class DiffuGRPOConfig(TrainingArguments):
         default=None,
         metadata={"help": "CRL-managed stage identity for exact resume semantics."},
     )
+    init_adapter_path: Optional[str] = field(
+        default="",
+        metadata={
+            "help": (
+                "Optional PEFT adapter checkpoint used to initialize policy training. "
+                "This warm-starts adapter weights only (not optimizer/scheduler state) "
+                "and is used by the CLD multi-stage workflow."
+            )
+        },
+    )
     cld_memory_path: Optional[str] = field(
         default=None,
         metadata={"help": "CRL-managed dcl_memory.json from a prior stage or same-stage resume."},

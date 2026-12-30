@@ -208,7 +208,10 @@ class StableDRLTrainer(DiffuGRPOTrainer):
             custom_rollout = getattr(self, "_custom_rollout_generate", None)
             if (
                 custom_rollout is not None
-                and bool(getattr(self.args, "use_block_grpo", False))
+                and (
+                    bool(getattr(self.args, "use_block_grpo", False))
+                    or bool(getattr(self.args, "use_hiblock", False))
+                )
                 # The custom rollout generates at one configured block length. When the
                 # dataset carries a block size per sample, taking this path would drop it
                 # and fall back to block_length (32 by default), so leave it to the

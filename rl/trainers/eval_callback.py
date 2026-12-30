@@ -28,8 +28,11 @@ from rl.trainers.cross_domain_generate import compute_prompt_embedding
 from rl.trainers.block_memory_trainer import BlockMemoryBank
 from rl.trainers.block_grpo_generate import generate_two_phase
 from rl.trainers.block_grpo_utils import (
+    build_candidate_token_seqs,
+    estimate_max_prefix_tokens,
     filter_block_candidates,
     filter_well_encoded_candidates,
+    max_prefix_tokens_from_seqs,
     parse_candidate_str,
 )
 
@@ -176,6 +179,7 @@ def dispatch_trainer_eval_callbacks(trainer) -> dict:
             model=gen_model,
             model_wrapped=gen_model,
         )
+        metrics.update(getattr(callback, "last_eval_metrics", None) or {})
     trainer._memory_tracker.stop_and_update_metrics(metrics)
     return metrics
 
@@ -334,38 +338,33 @@ class AccuracyEvalCallback(TrainerCallback):
                     eval_domain=resolve_eval_domain_from_class(dataset_name),
                 )
 
-                # Log to wandb if enabled
-                if args.report_to and "wandb" in args.report_to:
-                    _log_eval_metrics(accelerator, state, {"eval/accuracy": accuracy})
-                    if num_correct is not None and num_total is not None:
-                        print(f"Eval Accuracy: {accuracy:.4f} ({int(num_correct)}/{int(num_total)})")
-                    else:
-                        print(f"Eval Accuracy: {accuracy:.4f} ({len(all_generations)}/{len(all_generations)})")
+                _log_eval_metrics(accelerator, state, {"eval/accuracy": accuracy})
+                self.last_eval_metrics = {"eval/accuracy": accuracy}
+                if num_correct is not None and num_total is not None:
+                    print(f"Eval Accuracy: {accuracy:.4f} ({int(num_correct)}/{int(num_total)})")
+                else:
+                    print(f"Eval Accuracy: {accuracy:.4f} ({len(all_generations)}/{len(all_generations)})")
 
-                    # Construct the top 20 testing samples table
-                    table_data = []
-                    for item in all_generations[:20]:
-                        table_data.append(
-                            {
-                                "prompt": item["prompt_input"],
-                                "completion": item["generations"],
-                                "ground_truth": str(item["ground_truth"]),
-                            }
-                        )
+                # Construct the top 20 testing samples table
+                table_data = []
+                for item in all_generations[:20]:
+                    table_data.append(
+                        {
+                            "prompt": item["prompt_input"],
+                            "completion": item["generations"],
+                            "ground_truth": str(item["ground_truth"]),
+                        }
+                    )
 
-                    df_table = pd.DataFrame(table_data)
-                    _log_eval_wandb_table(
-                        state, "testing_samples", wandb.Table(dataframe=df_table)
-                    )
-                    print(
-                        f"Uploaded evaluation table with {len(df_table)} samples to WandB."
-                    )
+                df_table = pd.DataFrame(table_data)
+                _log_eval_wandb_table(
+                    state, "testing_samples", wandb.Table(dataframe=df_table)
+                )
 
             except Exception as e:
                 # If parsing fails, print a helpful message but don't crash training
                 print(f"Evaluation parsing error: {e}")
-                if args.report_to and "wandb" in args.report_to:
-                    _log_eval_metrics(accelerator, state, {"eval/accuracy": 0.0})
+                _log_eval_metrics(accelerator, state, {"eval/accuracy": 0.0})
                 accelerator.log({"accuracy": 0.0}, step=state.global_step)
 
         # Synchronize all processes
@@ -510,18 +509,18 @@ class BlockMemoryAccuracyEvalCallback(AccuracyEvalCallback):
                     eval_domain=self.domain_name,
                 )
 
-                if args.report_to and "wandb" in args.report_to:
-                    acc_key = (
-                        f"eval/accuracy/{self.domain_name}"
-                        if self.domain_name
-                        else "eval/accuracy"
-                    )
-                    _log_eval_metrics(accelerator, state, {acc_key: accuracy})
-                    tag = f"[Block-Memory/{self.domain_name}]" if self.domain_name else "[Block-Memory]"
-                    if num_correct is not None and num_total is not None:
-                        print(f"{tag} Accuracy: {accuracy:.4f} ({int(num_correct)}/{int(num_total)})")
-                    else:
-                        print(f"{tag} Accuracy: {accuracy:.4f}")
+                acc_key = (
+                    f"eval/accuracy/{self.domain_name}"
+                    if self.domain_name
+                    else "eval/accuracy"
+                )
+                _log_eval_metrics(accelerator, state, {acc_key: accuracy})
+                self.last_eval_metrics = {acc_key: accuracy}
+                tag = f"[Block-Memory/{self.domain_name}]" if self.domain_name else "[Block-Memory]"
+                if num_correct is not None and num_total is not None:
+                    print(f"{tag} Accuracy: {accuracy:.4f} ({int(num_correct)}/{int(num_total)})")
+                else:
+                    print(f"{tag} Accuracy: {accuracy:.4f}")
             except Exception as e:
                 print(f"[Block-Memory eval] parsing error: {e}")
 
@@ -567,10 +566,15 @@ class BlockGRPOPredictEvalCallback(AccuracyEvalCallback):
         self._infer_total_count = 0
 
     def _candidates(self) -> list[int]:
-        body = max(1, int(self.gen_length) - 1)
-        raw = filter_block_candidates(
-            parse_candidate_str(self.block_size_candidates), body
+        cands = parse_candidate_str(self.block_size_candidates)
+        seqs = build_candidate_token_seqs(self.tokenizer, cands)
+        prefix = (
+            max_prefix_tokens_from_seqs(seqs)
+            if seqs
+            else estimate_max_prefix_tokens(cands)
         )
+        body = max(1, int(self.gen_length) - prefix)
+        raw = filter_block_candidates(cands, body)
         enc = filter_well_encoded_candidates(self.tokenizer, raw)
         return enc or raw or [8]
 
@@ -682,18 +686,18 @@ class BlockGRPOPredictEvalCallback(AccuracyEvalCallback):
                     eval_domain=self.domain_name,
                 )
 
-                if args.report_to and "wandb" in args.report_to:
-                    acc_key = (
-                        f"eval/accuracy/{self.domain_name}"
-                        if self.domain_name
-                        else "eval/accuracy"
-                    )
-                    _log_eval_metrics(accelerator, state, {acc_key: accuracy})
-                    tag = f"[Block-GRPO/{self.domain_name}]" if self.domain_name else "[Block-GRPO]"
-                    if num_correct is not None and num_total is not None:
-                        print(f"{tag} Accuracy: {accuracy:.4f} ({int(num_correct)}/{int(num_total)})")
-                    else:
-                        print(f"{tag} Accuracy: {accuracy:.4f}")
+                acc_key = (
+                    f"eval/accuracy/{self.domain_name}"
+                    if self.domain_name
+                    else "eval/accuracy"
+                )
+                _log_eval_metrics(accelerator, state, {acc_key: accuracy})
+                self.last_eval_metrics = {acc_key: accuracy}
+                tag = f"[Block-GRPO/{self.domain_name}]" if self.domain_name else "[Block-GRPO]"
+                if num_correct is not None and num_total is not None:
+                    print(f"{tag} Accuracy: {accuracy:.4f} ({int(num_correct)}/{int(num_total)})")
+                else:
+                    print(f"{tag} Accuracy: {accuracy:.4f}")
             except Exception as e:
                 print(f"[Block-GRPO eval] parsing error: {e}")
 

@@ -440,6 +440,7 @@ def main(grpo_config, model_config):
     tt_block = str(getattr(grpo_config, "trainer_type", "") or "").lower()
     opsd_doms_raw = getattr(grpo_config, "opsd_domains", None)
     gdsd_doms_raw = getattr(grpo_config, "gdsd_domains", None)
+    hiblock_doms_raw = getattr(grpo_config, "hiblock_domains", None)
     _block_multi = (
         bool(getattr(grpo_config, "use_block_grpo", False))
         or bool(getattr(grpo_config, "use_block_memory", False))
@@ -447,15 +448,20 @@ def main(grpo_config, model_config):
         or tt_block.startswith("block_memory_")
         or (tt_block in ("opsd", "b1_opsd") and opsd_doms_raw)
         or (tt_block in ("gdsd", "b1_gdsd") and gdsd_doms_raw)
+        or (tt_block.startswith("hiblock_") and hiblock_doms_raw)
     )
     if _block_multi:
-        doms_raw = (
+        doms_raw = hiblock_doms_raw if tt_block.startswith("hiblock_") else (
             getattr(grpo_config, "block_grpo_domains", None)
             or getattr(grpo_config, "block_memory_domains", None)
             or opsd_doms_raw
             or gdsd_doms_raw
+            or hiblock_doms_raw
         )
-        single_dom = getattr(grpo_config, "block_grpo_single_domain", None)
+        single_dom = (
+            getattr(grpo_config, "block_grpo_single_domain", None)
+            or getattr(grpo_config, "hiblock_single_domain", None)
+        )
         if single_dom:
             domain_names = [str(single_dom).strip()]
         elif doms_raw:
@@ -486,6 +492,12 @@ def main(grpo_config, model_config):
                 )
             if is_main_process():
                 print(f"[Block] Multi-domain training enabled: domains={domain_names}")
+            if tt_block.startswith("hiblock_"):
+                _balance = bool(getattr(grpo_config, "hiblock_balance_domains", True))
+            elif opsd_doms_raw:
+                _balance = bool(getattr(grpo_config, "opsd_balance_domains", True))
+            else:
+                _balance = bool(getattr(grpo_config, "block_grpo_balance_domains", True))
             if "opsd" in tt_l:
                 # OPSD variants (opsd / b1_opsd / block_grpo_opsd / block_memory_opsd):
                 # d-OPSD domains use aligned loaders; others keep DOMAIN_TRAIN_LOADER.
@@ -493,26 +505,17 @@ def main(grpo_config, model_config):
                     DOMAIN_TRAIN_LOADER,
                     add_ref=bool(getattr(grpo_config, "opsd_add_ref", False)),
                 )
-                balance = bool(
-                    getattr(grpo_config, "opsd_balance_domains", True)
-                    if opsd_doms_raw
-                    else getattr(grpo_config, "block_grpo_balance_domains", True)
-                )
                 train_set = create_multi_domain_dataset(
                     domain_names,
                     seed=grpo_config.seed,
-                    balance_domains=balance,
+                    balance_domains=_balance,
                     loader_map=opsd_loader_map,
                 )
             else:
                 train_set = create_multi_domain_dataset(
                     domain_names,
                     seed=grpo_config.seed,
-                    balance_domains=bool(
-                        getattr(grpo_config, "block_grpo_balance_domains", True)
-                        if not opsd_doms_raw
-                        else getattr(grpo_config, "opsd_balance_domains", True)
-                    ),
+                    balance_domains=_balance,
                 )
             active_reward_map = {d: DOMAIN_REWARD_MAP[d] for d in domain_names}
             unified_reward_func = create_multi_domain_reward_func(active_reward_map)
@@ -558,6 +561,135 @@ def main(grpo_config, model_config):
             reward_functions = [unified_reward_func]
             if is_main_process():
                 print(f"[Block] Single-domain training: {dom0} ({len(train_set)} samples)")
+
+    # Held-out slice of the training domain for checkpoint selection. Placed after
+    # every train_set branch. The data is pre-shuffled, so the tail is a random split.
+    _heldout_fraction = float(os.environ.get("BLOCKR1_HELDOUT_FRACTION", "0.1") or 0)
+    heldout_set = None
+    if _heldout_fraction > 0:
+        if not 0 < _heldout_fraction < 1:
+            raise ValueError("BLOCKR1_HELDOUT_FRACTION must be between 0 and 1")
+        _total = len(train_set)
+        _n_held = max(1, min(int(round(_total * _heldout_fraction)), _total - 1))
+        heldout_set = train_set.select(range(_total - _n_held, _total))
+        train_set = train_set.select(range(0, _total - _n_held))
+        if is_main_process():
+            print(
+                f"[Split] {grpo_config.dataset}: held out {len(heldout_set)} of "
+                f"{_total} examples ({_heldout_fraction:.1%}) for checkpoint "
+                f"selection, {len(train_set)} left for training"
+            )
+
+    def _selection_dataset(benchmark_dataset):
+        """Held-out split when enabled, otherwise the benchmark dataset."""
+        return heldout_set if heldout_set is not None else benchmark_dataset
+
+    def _gold(answer):
+        """Scorers compare against the boxed value, not the whole derivation."""
+        text = str(answer)
+        if "\\boxed" not in text:
+            return answer
+        from rl.eval.parser_helper import last_boxed_only_string, remove_boxed
+
+        try:
+            return remove_boxed(last_boxed_only_string(text)) or answer
+        except Exception:
+            return answer
+
+    _HELDOUT_GOLD_COLUMNS = {
+        "CTDDataset": ("numbers", "target"),
+        "SudokuDataset": ("solution",),
+        "KodCodeDataset": ("solution", "test_list", "func_name_pars"),
+        "MBPPDataset": ("solution", "test_list"),
+        "HumanEvalDataset": ("solution", "test_list"),
+        "MMLUDataset": ("answer", "choices"),
+        "MMLUProDataset": ("answer", "choices"),
+        "HellaSwagDataset": ("answer", "choices"),
+        "ARCCDataset": ("answer", "choices"),
+        "ARCEDataset": ("answer", "choices"),
+        "GPQADataset": ("answer", "choices"),
+    }
+
+    def _heldout_item(benchmark_dataset, row, prompt, question):
+        """Build the tuple the benchmark collate_fn expects from a training row."""
+        name = type(benchmark_dataset).__name__
+        if name == "CTDDataset":
+            return prompt, question, ([int(n) for n in row["numbers"]], int(row["target"]))
+        if name == "SudokuDataset":
+            return prompt, question, row["solution"]
+        if name == "KodCodeDataset":
+            return prompt, question, row["solution"], row["test_list"], row["func_name_pars"]
+        if name in ("MBPPDataset", "HumanEvalDataset"):
+            return prompt, question, row["solution"], row["test_list"]
+        if _HELDOUT_GOLD_COLUMNS.get(name) == ("answer", "choices"):
+            return prompt, question, _gold(row["answer"]), row["choices"]
+        return prompt, question, _gold(row["answer"])
+
+    def _heldout_view(benchmark_dataset, rows):
+        """Held-out rows wrapped in the benchmark class, or that class unchanged."""
+        if rows is None or len(rows) == 0:
+            if is_main_process():
+                print(
+                    f"[Split] {type(benchmark_dataset).__name__}: no held-out rows, "
+                    f"evaluating on the benchmark set instead"
+                )
+            return benchmark_dataset
+        name = type(benchmark_dataset).__name__
+        needed = ("prompt",) + _HELDOUT_GOLD_COLUMNS.get(name, ("answer",))
+        if not set(needed) <= set(rows.column_names):
+            probe_ok = False
+        else:
+            step = max(1, len(rows) // 16)
+            probe_ok = all(
+                rows[i][column] is not None
+                for i in range(0, len(rows), step)
+                for column in needed
+            )
+        if not probe_ok:
+            if is_main_process():
+                print(
+                    f"[Split] {name}: held-out rows are missing {list(needed)}, "
+                    f"evaluating on the benchmark set instead"
+                )
+            return benchmark_dataset
+        import numpy as _np
+
+        base = type(benchmark_dataset)
+
+        class _HeldOutView(base):
+            def __init__(self):
+                self.__dict__.update(benchmark_dataset.__dict__)
+                self.dataset = rows
+                sub = getattr(benchmark_dataset, "subsample", None)
+                cap = 0 if sub is None else len(sub)
+                self.subsample = _np.arange(
+                    len(rows) if cap <= 0 else min(len(rows), cap)
+                )
+
+            def __getitem__(self, idx):
+                row = rows[int(self.subsample[int(idx)])]
+                messages = row["prompt"]
+                prompt = self.tokenizer.apply_chat_template(
+                    messages, add_generation_prompt=True, tokenize=False
+                )
+                if getattr(self, "add_reasoning", False):
+                    prompt = prompt + "<reasoning>"
+                return _heldout_item(benchmark_dataset, row, prompt, messages[-1]["content"])
+
+        _HeldOutView.__name__ = base.__name__
+        _HeldOutView.__qualname__ = base.__qualname__
+        return _HeldOutView()
+
+    def _selection_eval_dataset(benchmark_dataset):
+        """Held-out split wrapped in the benchmark class, otherwise that class."""
+        return _heldout_view(benchmark_dataset, heldout_set)
+
+    def _domain_eval_dataset(benchmark_dataset, domain):
+        """Per-domain slice of the held-out split, otherwise the benchmark class."""
+        rows = heldout_set
+        if rows is not None and "domain" in rows.column_names:
+            rows = rows.filter(lambda row: row["domain"] == domain)
+        return _heldout_view(benchmark_dataset, rows)
 
     # Set up device
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -644,7 +776,17 @@ def main(grpo_config, model_config):
         grpo_config.ddp_find_unused_parameters = True
     from rl.llada2_compat import _detect_rocm
     _is_rocm_early = _detect_rocm()
-    if _model_type == "llada2_moe":
+    # Opt-in bf16 load. The default path below quantises the policy to NF4.
+    _force_bf16 = os.environ.get("BLOCKR1_DISABLE_4BIT", "").strip().lower() in {"1", "true", "yes"}
+    if _force_bf16:
+        _load_kwargs = dict(
+            pretrained_model_name_or_path=grpo_config.model_path,
+            trust_remote_code=True,
+            torch_dtype=torch.bfloat16,
+            revision=_revision,
+        )
+        print("[INFO] BLOCKR1_DISABLE_4BIT set - loading in bf16, 4-bit quantisation disabled")
+    elif _model_type == "llada2_moe":
         _load_kwargs = dict(
             pretrained_model_name_or_path=grpo_config.model_path,
             trust_remote_code=True,
@@ -686,6 +828,15 @@ def main(grpo_config, model_config):
     )
     tokenizer.pad_token = tokenizer.eos_token
     model.config.use_cache = False
+
+    from rl.trainers.train_utils import warm_start_peft_adapter
+
+    model, _adapter_warm_started = warm_start_peft_adapter(
+        model,
+        getattr(grpo_config, "init_adapter_path", ""),
+        device=device,
+        logger=print if is_main_process() else None,
+    )
 
     # Auto-detect and set mask_id.
     # Priority: tokenizer.mask_token_id -> model.config.mask_token_id
@@ -740,6 +891,47 @@ def main(grpo_config, model_config):
         if is_main_process():
             print(
                 f"[Block-GRPO] Refreshed train-set prompts with encodable candidates {_enc}"
+            )
+
+    if str(getattr(grpo_config, "trainer_type", "") or "").lower().startswith("hiblock_"):
+        from rl.trainers.hiblock_utils import (
+            align_max_completion_length,
+            build_candidate_token_seqs,
+            estimate_max_prefix_tokens,
+            max_prefix_tokens_from_seqs,
+            parse_candidate_str,
+            refresh_hiblock_prompts_in_dataset,
+            set_active_hiblock_candidates,
+            warn_if_candidates_not_single_token,
+        )
+
+        _hb_raw = parse_candidate_str(
+            getattr(grpo_config, "hiblock_block_size_candidates", "1,4,8,16,32,64")
+        )
+        _enc = warn_if_candidates_not_single_token(
+            tokenizer, _hb_raw, main_process=is_main_process()
+        )
+        if not _enc:
+            raise ValueError(
+                "[HiBlock] No block-size candidates encode as exact decimal strings "
+                "for this tokenizer. Adjust --hiblock_block_size_candidates."
+            )
+        _seq_map = build_candidate_token_seqs(tokenizer, _enc)
+        _max_prefix = max_prefix_tokens_from_seqs(_seq_map)
+        _old_mc = int(grpo_config.max_completion_length)
+        _body = max(1, _old_mc - estimate_max_prefix_tokens(_hb_raw))
+        _new_mc = align_max_completion_length(
+            _body + _max_prefix, _enc, max_prefix_tokens=_max_prefix
+        )
+        grpo_config.max_completion_length = _new_mc
+        if _enc != _hb_raw:
+            grpo_config.hiblock_block_size_candidates = ",".join(str(x) for x in _enc)
+            set_active_hiblock_candidates(_enc)
+            train_set = refresh_hiblock_prompts_in_dataset(train_set, _enc)
+        if is_main_process():
+            print(
+                f"[HiBlock] Tokenizer candidates {_enc}, size-token prefix {_max_prefix}, "
+                f"max_completion_length {_old_mc} -> {_new_mc}"
             )
 
     # Patch for Dream model: add prepare_inputs_for_generation if missing (required by PEFT)
@@ -1006,7 +1198,7 @@ def main(grpo_config, model_config):
     val_dataset = DATASET_MAP[grpo_config.dataset](tokenizer, **_eval_kwargs)
 
     # Configure LoRA for parameter-efficient fine-tuning
-    peft_config = LoraConfig(
+    peft_config = None if _adapter_warm_started else LoraConfig(
         r=model_config.lora_r,
         lora_alpha=model_config.lora_alpha,
         target_modules=[
@@ -1128,7 +1320,7 @@ def main(grpo_config, model_config):
             block_grpo_eval_callbacks.append(
                 block_grpo_per_domain_eval_callback(
                     ed,
-                    eval_dataset=ed_val,
+                    eval_dataset=_domain_eval_dataset(ed_val, ed),
                     tokenizer=tokenizer,
                     gen_length=grpo_config.max_completion_length,
                     temperature=0.0,
@@ -1156,7 +1348,7 @@ def main(grpo_config, model_config):
             val_dataset = DATASET_MAP[grpo_config.dataset](tokenizer, **_ed_kw)
             block_grpo_eval_callbacks = [
                 BlockGRPOPredictEvalCallback(
-                    val_dataset,
+                    _selection_eval_dataset(val_dataset),
                     tokenizer=tokenizer,
                     gen_length=grpo_config.max_completion_length,
                     temperature=0.0,
@@ -1177,7 +1369,7 @@ def main(grpo_config, model_config):
             peft_config=peft_config,
             reward_funcs=reward_functions,
             train_dataset=train_set,
-            eval_dataset=val_dataset,
+            eval_dataset=_selection_dataset(val_dataset),
             callbacks=block_grpo_eval_callbacks,
         )
 
@@ -1197,6 +1389,45 @@ def main(grpo_config, model_config):
             )
 
         HiBlockTrainerClass = get_hiblock_trainer(base_algo)
+        hiblock_eval_domains = [
+            d.strip()
+            for d in str(getattr(grpo_config, "hiblock_eval_domains", "") or "").split(",")
+            if d.strip()
+        ] or [grpo_config.dataset]
+        hiblock_eval_callbacks = []
+        for ed in hiblock_eval_domains:
+            if ed not in DATASET_MAP:
+                if is_main_process():
+                    print(f"[HiBlock] Skip eval domain (no DATASET_MAP): {ed!r}")
+                continue
+            ed_val = DATASET_MAP[ed](
+                tokenizer,
+                **build_eval_dataset_kwargs(
+                    ed,
+                    seed=grpo_config.seed,
+                    for_training=True,
+                    trainer_type=grpo_config.trainer_type,
+                ),
+            )
+            hiblock_eval_callbacks.append(
+                block_grpo_per_domain_eval_callback(
+                    ed,
+                    eval_dataset=_domain_eval_dataset(ed_val, ed),
+                    tokenizer=tokenizer,
+                    gen_length=grpo_config.max_completion_length,
+                    temperature=0.0,
+                    steps=grpo_config.diffusion_steps,
+                    fallback_block_length=grpo_config.block_length,
+                    infer_fallback_block_size=getattr(
+                        grpo_config, "hiblock_infer_fallback_block_size", 8
+                    ),
+                    batch_size=grpo_config.per_device_eval_batch_size,
+                    block_size_candidates=grpo_config.hiblock_block_size_candidates,
+                )
+            )
+        if is_main_process():
+            print(f"[HiBlock] Eval domains: {hiblock_eval_domains}")
+
         trainer = HiBlockTrainerClass(
             args=grpo_config,
             model=model,
@@ -1204,7 +1435,8 @@ def main(grpo_config, model_config):
             peft_config=peft_config,
             reward_funcs=reward_functions,
             train_dataset=train_set,
-            eval_dataset=val_dataset,
+            eval_dataset=_selection_dataset(val_dataset),
+            callbacks=hiblock_eval_callbacks,
         )
 
     # ------------------------------------------------------------------
@@ -1257,7 +1489,7 @@ def main(grpo_config, model_config):
             block_memory_eval_callbacks.append(
                 block_memory_per_domain_eval_callback(
                     ed,
-                    eval_dataset=ed_val,
+                    eval_dataset=_domain_eval_dataset(ed_val, ed),
                     tokenizer=tokenizer,
                     gen_length=grpo_config.max_completion_length,
                     temperature=0.0,
@@ -1282,7 +1514,7 @@ def main(grpo_config, model_config):
             )
             block_memory_eval_callbacks = [
                 BlockMemoryAccuracyEvalCallback(
-                    val_dataset,
+                    _selection_eval_dataset(val_dataset),
                     tokenizer=tokenizer,
                     gen_length=grpo_config.max_completion_length,
                     temperature=0.0,
@@ -1328,7 +1560,7 @@ def main(grpo_config, model_config):
             peft_config=peft_config,
             reward_funcs=reward_functions,
             train_dataset=train_set,
-            eval_dataset=val_dataset,
+            eval_dataset=_selection_dataset(val_dataset),
             callbacks=block_memory_eval_callbacks,
         )
         trainer.add_callback(BlockMemorySaveCallback(trainer))
@@ -1342,10 +1574,10 @@ def main(grpo_config, model_config):
             peft_config=peft_config,
             reward_funcs=reward_functions,
             train_dataset=train_set,
-            eval_dataset=val_dataset,
+            eval_dataset=_selection_dataset(val_dataset),
             callbacks=[
                 AccuracyEvalCallback(
-                    val_dataset,
+                    _selection_eval_dataset(val_dataset),
                     tokenizer=tokenizer,
                     gen_length=grpo_config.max_completion_length,
                     temperature=0.0,
@@ -1363,10 +1595,10 @@ def main(grpo_config, model_config):
             peft_config=peft_config,
             reward_funcs=reward_functions,
             train_dataset=train_set,
-            eval_dataset=val_dataset,
+            eval_dataset=_selection_dataset(val_dataset),
             callbacks=[
                 AccuracyEvalCallback(
-                    val_dataset,
+                    _selection_eval_dataset(val_dataset),
                     tokenizer=tokenizer,
                     gen_length=grpo_config.max_completion_length,
                     temperature=0.0,
@@ -1384,10 +1616,10 @@ def main(grpo_config, model_config):
             peft_config=peft_config,
             reward_funcs=reward_functions,
             train_dataset=train_set,
-            eval_dataset=val_dataset,
+            eval_dataset=_selection_dataset(val_dataset),
             callbacks=[
                 AccuracyEvalCallback(
-                    val_dataset,
+                    _selection_eval_dataset(val_dataset),
                     tokenizer=tokenizer,
                     gen_length=grpo_config.max_completion_length,
                     temperature=0.0,
@@ -1405,10 +1637,10 @@ def main(grpo_config, model_config):
             peft_config=peft_config,
             reward_funcs=reward_functions,
             train_dataset=train_set,
-            eval_dataset=val_dataset,
+            eval_dataset=_selection_dataset(val_dataset),
             callbacks=[
                 AccuracyEvalCallback(
-                    val_dataset,
+                    _selection_eval_dataset(val_dataset),
                     tokenizer=tokenizer,
                     gen_length=grpo_config.max_completion_length,
                     temperature=0.0,
@@ -1426,10 +1658,10 @@ def main(grpo_config, model_config):
             peft_config=peft_config,
             reward_funcs=reward_functions,
             train_dataset=train_set,
-            eval_dataset=val_dataset,
+            eval_dataset=_selection_dataset(val_dataset),
             callbacks=[
                 AccuracyEvalCallback(
-                    val_dataset,
+                    _selection_eval_dataset(val_dataset),
                     tokenizer=tokenizer,
                     gen_length=grpo_config.max_completion_length,
                     temperature=0.0,
@@ -1447,10 +1679,10 @@ def main(grpo_config, model_config):
             peft_config=peft_config,
             reward_funcs=reward_functions,
             train_dataset=train_set,
-            eval_dataset=val_dataset,
+            eval_dataset=_selection_dataset(val_dataset),
             callbacks=[
                 AccuracyEvalCallback(
-                    val_dataset,
+                    _selection_eval_dataset(val_dataset),
                     tokenizer=tokenizer,
                     gen_length=grpo_config.max_completion_length,
                     temperature=0.0,
@@ -1468,10 +1700,10 @@ def main(grpo_config, model_config):
             peft_config=peft_config,
             reward_funcs=reward_functions,
             train_dataset=train_set,
-            eval_dataset=val_dataset,
+            eval_dataset=_selection_dataset(val_dataset),
             callbacks=[
                 AccuracyEvalCallback(
-                    val_dataset,
+                    _selection_eval_dataset(val_dataset),
                     tokenizer=tokenizer,
                     gen_length=grpo_config.max_completion_length,
                     temperature=0.0,
@@ -1490,10 +1722,10 @@ def main(grpo_config, model_config):
             peft_config=peft_config,
             reward_funcs=reward_functions,
             train_dataset=train_set,
-            eval_dataset=val_dataset,
+            eval_dataset=_selection_dataset(val_dataset),
             callbacks=[
                 AccuracyEvalCallback(
-                    val_dataset,
+                    _selection_eval_dataset(val_dataset),
                     tokenizer=tokenizer,
                     gen_length=grpo_config.max_completion_length,
                     temperature=0.0,
@@ -1511,10 +1743,10 @@ def main(grpo_config, model_config):
             peft_config=peft_config,
             reward_funcs=reward_functions,
             train_dataset=train_set,
-            eval_dataset=val_dataset,
+            eval_dataset=_selection_dataset(val_dataset),
             callbacks=[
                 AccuracyEvalCallback(
-                    val_dataset,
+                    _selection_eval_dataset(val_dataset),
                     tokenizer=tokenizer,
                     gen_length=grpo_config.max_completion_length,
                     temperature=0.0,
@@ -1532,10 +1764,10 @@ def main(grpo_config, model_config):
             peft_config=peft_config,
             reward_funcs=reward_functions,
             train_dataset=train_set,
-            eval_dataset=val_dataset,
+            eval_dataset=_selection_dataset(val_dataset),
             callbacks=[
                 AccuracyEvalCallback(
-                    val_dataset,
+                    _selection_eval_dataset(val_dataset),
                     tokenizer=tokenizer,
                     gen_length=grpo_config.max_completion_length,
                     temperature=0.0,
@@ -1553,10 +1785,10 @@ def main(grpo_config, model_config):
             peft_config=peft_config,
             reward_funcs=reward_functions,
             train_dataset=train_set,
-            eval_dataset=val_dataset,
+            eval_dataset=_selection_dataset(val_dataset),
             callbacks=[
                 AccuracyEvalCallback(
-                    val_dataset,
+                    _selection_eval_dataset(val_dataset),
                     tokenizer=tokenizer,
                     gen_length=grpo_config.max_completion_length,
                     temperature=0.0,
@@ -1579,10 +1811,10 @@ def main(grpo_config, model_config):
             peft_config=peft_config,
             reward_funcs=reward_functions,
             train_dataset=train_set,
-            eval_dataset=val_dataset,
+            eval_dataset=_selection_dataset(val_dataset),
             callbacks=[
                 AccuracyEvalCallback(
-                    val_dataset,
+                    _selection_eval_dataset(val_dataset),
                     tokenizer=tokenizer,
                     gen_length=grpo_config.max_completion_length,
                     temperature=0.0,

@@ -2,6 +2,7 @@
 Following dLLM-Factory's approach, we add compatibility utilities for LLaDA2-MoE models to enable seamless evaluation and generation without needing special-cased code paths in the main training/evaluation loops.
 """
 
+from contextlib import contextmanager
 import functools
 import types
 from typing import TypedDict
@@ -160,6 +161,74 @@ def set_sdar_eval_block_length(model, block_length: int) -> None:
         m = m.module
     inner = getattr(m, "model", m)
     inner._sdar_eval_block_length = int(block_length)
+
+
+def _unwrap_backbone(model):
+    """Return the remote-code backbone under DDP/PEFT wrappers."""
+    current = model
+    seen = set()
+    for _ in range(8):
+        if id(current) in seen:
+            break
+        seen.add(id(current))
+        if hasattr(current, "module"):
+            candidate = current.module
+        elif hasattr(current, "get_base_model"):
+            try:
+                candidate = current.get_base_model()
+            except Exception:
+                candidate = current
+        else:
+            candidate = current
+        if candidate is current:
+            break
+        current = candidate
+    return current
+
+
+
+@contextmanager
+def temporary_model_block_length(model, block_length: int):
+    """Temporarily set train/eval block masks for LLaDA2 and SDAR/TraDo.
+
+    JustGRPO evaluates and optimizes the same autoregressive factorization, so
+    changing only the eval-side mask is insufficient: optimizer forwards run
+    with ``model.training=True`` and read the train-side value.
+    """
+    block_length = int(block_length)
+    if block_length <= 0:
+        raise ValueError("temporary block_length must be positive")
+
+    backbone = _unwrap_backbone(model)
+    inner = getattr(backbone, "model", backbone)
+    model_type = str(getattr(getattr(backbone, "config", None), "model_type", ""))
+    if model_type == "llada2_moe":
+        attributes = (
+            "_llada2_train_block_length",
+            "_llada2_eval_block_length",
+        )
+    elif "sdar" in model_type.lower():
+        attributes = (
+            "_sdar_train_block_length",
+            "_sdar_eval_block_length",
+        )
+    else:
+        yield
+        return
+
+    missing = object()
+    previous = {name: getattr(inner, name, missing) for name in attributes}
+    for name in attributes:
+        setattr(inner, name, block_length)
+    try:
+        yield
+    finally:
+        for name, value in previous.items():
+            if value is missing:
+                delattr(inner, name)
+            else:
+                setattr(inner, name, value)
+
 
 
 def _detect_rocm() -> bool:
@@ -608,6 +677,8 @@ def generate_llada2_with_trajectory(
     remasking="low_confidence",
     mask_id=None,
     eos_token_id=None,
+    prompt_lengths=None,
+    left_padding=None,
 ):
     """LLaDA2-MoE generation with denoising trajectory for OPSD training."""
     from rl.trainers.train_utils import get_mask_id as _get_mask_id
@@ -631,7 +702,11 @@ def generate_llada2_with_trajectory(
         device=device,
     )
     x[:, :prompt_length] = prompt.clone()
-    prompt_index = x != mask_id
+    if prompt_lengths is None:
+        prompt_index = x != mask_id
+    else:
+        positions = torch.arange(x.shape[1], device=device)[None, :]
+        prompt_index = positions < prompt_lengths.to(device)[:, None]
 
     from rl.trainers.train_utils import is_llada2_mini, prefill_answer_structure
 

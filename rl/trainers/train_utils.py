@@ -2,6 +2,7 @@
 
 import inspect
 import math
+import os
 from typing import Any, Callable, Dict, List, MutableMapping, Optional
 
 import torch
@@ -310,6 +311,163 @@ def prepare_diffusion_attention_mask(model, attention_mask):
     min_val = torch.finfo(dt).min
     bias = (~keep).to(dtype=dt) * min_val
     return bias[:, None, None, :].to(device=attention_mask.device)
+
+
+def completion_terminator_ids(tokenizer) -> set[int]:
+    stop_ids = set()
+    eos_id = getattr(tokenizer, "eos_token_id", None)
+    if eos_id is not None:
+        stop_ids.add(int(eos_id))
+
+    # LLaDA2 chat templates close assistant turns with <|role_end|>, whereas
+    # eos_token_id refers to <|endoftext|>. Ignoring role_end trains/scores
+    # arbitrary diffusion tokens after an already complete response.
+    convert = getattr(tokenizer, "convert_tokens_to_ids", None)
+    if callable(convert):
+        role_end_id = convert("<|role_end|>")
+        unk_id = getattr(tokenizer, "unk_token_id", None)
+        if (
+            role_end_id is not None
+            and int(role_end_id) >= 0
+            and (unk_id is None or int(role_end_id) != int(unk_id))
+        ):
+            stop_ids.add(int(role_end_id))
+
+    return stop_ids
+
+
+
+def warm_start_peft_adapter(
+    model,
+    adapter_path: Optional[str],
+    *,
+    device,
+    logger: Optional[Callable[[str], None]] = None,
+):
+    """Load an existing LoRA policy as the active trainable adapter.
+
+    Weights only: optimizer and scheduler state are reset. Returns
+    ``(model, warm_started)``; pass ``peft_config=None`` to TRL when it is true.
+    """
+    path = str(adapter_path or "").strip()
+    if not path:
+        return model, False
+
+    config_path = os.path.join(path, "adapter_config.json")
+    if not os.path.isfile(config_path):
+        raise FileNotFoundError(
+            "--init_adapter_path must point to a PEFT checkpoint containing "
+            f"adapter_config.json: {path}"
+        )
+
+    from peft import PeftModel
+    from rl.llada2_compat import patch_prepare_inputs_for_generation
+
+    patch_prepare_inputs_for_generation(model)
+    model = PeftModel.from_pretrained(
+        model,
+        path,
+        is_trainable=True,
+        torch_dtype=torch.bfloat16,
+    ).to(device)
+    if logger is not None:
+        trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        logger(
+            f"[CLD] Warm-started trainable policy adapter from {path} "
+            f"({trainable:,} trainable parameters)"
+        )
+    return model, True
+
+
+def register_llada_logits_slice_hook(model, sequence_slice):
+    """Slice LLaDA hidden states before its large vocabulary projection.
+
+    The official LLaDA remote-code model has no ``logits_to_keep`` argument.
+    Several RL losses need only a completion suffix (or one known position) but
+    otherwise materialise ``[batch, prompt + completion, vocab]`` and discard
+    most of it.  A pre-hook on the untied output head is mathematically exact:
+    transformer attention still sees the complete sequence, while the tokenwise
+    linear head is evaluated only for ``sequence_slice``.
+
+    Returns a removable PyTorch hook, or ``None`` for non-LLaDA/tied-head
+    models.  Callers must always remove a returned hook in ``finally``.
+    """
+    if not isinstance(sequence_slice, slice):
+        raise TypeError("sequence_slice must be a slice")
+
+    seen = set()
+    for candidate in _iter_wrapped_model_candidates(model):
+        if id(candidate) in seen:
+            continue
+        seen.add(id(candidate))
+        config = getattr(candidate, "config", None)
+        if (
+            str(getattr(config, "model_type", "") or "").lower() != "llada"
+            or bool(getattr(config, "weight_tying", False))
+        ):
+            continue
+
+        get_output_embeddings = getattr(candidate, "get_output_embeddings", None)
+        if not callable(get_output_embeddings):
+            continue
+        output_head = get_output_embeddings()
+        if not isinstance(output_head, torch.nn.Module):
+            continue
+
+        def _slice_hidden_states(_module, args):
+            if not args:
+                return args
+            hidden_states = args[0]
+            if not isinstance(hidden_states, torch.Tensor) or hidden_states.ndim != 3:
+                return args
+            sliced = hidden_states[:, sequence_slice, :]
+            if sliced.size(1) == hidden_states.size(1):
+                return args
+            return (sliced.contiguous(), *args[1:])
+
+        return output_head.register_forward_pre_hook(_slice_hidden_states)
+    return None
+
+
+
+def sanitize_logits_for_sampling(
+    logits: torch.Tensor,
+    *,
+    context: str = "generation",
+    min_finite_fraction: float = 0.99,
+) -> torch.Tensor:
+    """Exclude sparse invalid vocabulary entries and reject collapsed rows.
+
+    ``torch.argmax`` of an all-NaN row returns token 0, which is ``!`` in both
+    pinned LLaDA2 tokenizers.  This helper is therefore used before every
+    LLaDA2 sampling/softmax operation as well as by the training CE.
+    """
+    if not logits.is_floating_point() or logits.ndim < 1:
+        raise TypeError("logits must be a floating-point tensor")
+    vocab_size = int(logits.shape[-1])
+    if vocab_size <= 0:
+        raise ValueError("logits vocabulary dimension must be non-empty")
+
+    finite = torch.isfinite(logits)
+    if bool(finite.all()):
+        return logits
+
+    finite_counts = finite.sum(dim=-1)
+    minimum = max(1, int(math.ceil(vocab_size * float(min_finite_fraction))))
+    bad = finite_counts < minimum
+    if bool(bad.any()):
+        bad_indices = torch.nonzero(bad, as_tuple=False)
+        preview = bad_indices[:8].detach().cpu().tolist()
+        worst = int(finite_counts[bad].min().item())
+        raise FloatingPointError(
+            f"{context}: catastrophic non-finite logits in rows {preview}; "
+            f"worst row has {worst}/{vocab_size} finite values "
+            f"(required >= {minimum})."
+        )
+
+    # A non-finite entry must never win argmax or contribute softmax mass.
+    return logits.masked_fill(~finite, torch.finfo(logits.dtype).min)
+
 
 
 def apply_dream_logits_shift(logits, model):

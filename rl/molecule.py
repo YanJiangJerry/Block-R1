@@ -866,8 +866,8 @@ def score_molecule(candidate: Any, ground_truth: Mapping[str, Any] | str, *,
         generated = _property_value(str(smiles), task)
         decrease = _direction(truth.get("instruction")) == "decrease"
         success = generated < original if decrease else generated > original
-        # RePO's shipped reward code uses this signed magnitude. MOLECULE_PROPERTY_REWARD=binary, which
-        # MoD sets, uses the paper's binary float(success) instead.
+        # RePO's shipped reward code uses this signed magnitude. MOLECULE_PROPERTY_REWARD=binary,
+        # which MoD sets, uses float(success) instead.
         property_score = (original - generated) if decrease else (generated - original)
         if os.environ.get("MOLECULE_PROPERTY_REWARD", "continuous") == "binary":
             property_score = float(success)  # bounded; the unbounded delta pays chain-appending

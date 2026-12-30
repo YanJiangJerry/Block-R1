@@ -13,7 +13,7 @@
 #SBATCH -o ./logs/%A.output
 #SBATCH -e ./logs/%A.error
 
-# HiBlock: dLLM predicts block size (1-token prefix) + StableDRL (SPG/SNIS).
+# HiBlock: dLLM predicts a decimal block-size prefix + StableDRL (SPG/SNIS).
 # Edit #SBATCH for your cluster. Activate conda env before running locally.
 
 set -euo pipefail
@@ -45,6 +45,16 @@ esac
 # Multi-domain training by default. Single-domain: HIBLOCK_SINGLE_DOMAIN=gsm8k
 HIBLOCK_DOMAINS="${HIBLOCK_DOMAINS:-gsm8k,math,countdown,sudoku,kodcode,knights_and_knaves}"
 HIBLOCK_SINGLE_DOMAIN="${HIBLOCK_SINGLE_DOMAIN:-}"
+
+# Leave-one-domain-out: drop the target from training. Checkpoint selection stays on the
+# source domains, so the target is measured at test time only.
+HIBLOCK_LEAVE_OUT="${HIBLOCK_LEAVE_OUT:-}"
+if [ -n "$HIBLOCK_LEAVE_OUT" ]; then
+  HIBLOCK_DOMAINS=$(echo "$HIBLOCK_DOMAINS" | tr ',' '\n' | grep -vx "$HIBLOCK_LEAVE_OUT" | paste -sd, -)
+  HIBLOCK_EVAL_DOMAINS="${HIBLOCK_EVAL_DOMAINS:-$HIBLOCK_DOMAINS}"
+  [ -n "$HIBLOCK_DOMAINS" ] || { echo "HIBLOCK_LEAVE_OUT removed every domain" >&2; exit 1; }
+  echo "[HiBlock] leave-one-domain-out: train on $HIBLOCK_DOMAINS, held out $HIBLOCK_LEAVE_OUT"
+fi
 # In-training eval (defaults differ from train domains — fewer, faster benchmarks).
 if [ -n "$HIBLOCK_SINGLE_DOMAIN" ]; then
   HIBLOCK_EVAL_DOMAINS="${HIBLOCK_EVAL_DOMAINS:-$HIBLOCK_SINGLE_DOMAIN}"
@@ -55,14 +65,20 @@ fi
 DATASET="${DATASET:-gsm8k}"
 
 # HiBlock hyperparameters (dLLM-predicted block size, no external memory)
-HIBLOCK_CANDIDATES="1,4,8,16,32,64"
-HIBLOCK_EFFICIENCY_WEIGHT="${HIBLOCK_EFFICIENCY_WEIGHT:-0.1}"
+HIBLOCK_CANDIDATES="${HIBLOCK_CANDIDATES:-4,8,16,32,64,128}"
+HIBLOCK_EFFICIENCY_WEIGHT="${HIBLOCK_EFFICIENCY_WEIGHT:-0.3}"
+BETA="${BETA:-0.0}"
+STABLE_DRL_ADVANTAGE_MODE="${STABLE_DRL_ADVANTAGE_MODE:-grpo_std}"
+HIBLOCK_EFFICIENCY_MODE="${HIBLOCK_EFFICIENCY_MODE:-legacy_linear}"
+HIBLOCK_EFFICIENCY_WARMUP_STEPS="${HIBLOCK_EFFICIENCY_WARMUP_STEPS:-0}"
+HIBLOCK_MIN_PROMPT_LENGTH="${HIBLOCK_MIN_PROMPT_LENGTH:-0}"
+export BLOCKR1_HELDOUT_FRACTION="${BLOCKR1_HELDOUT_FRACTION:-0.1}"
 HIBLOCK_GROUP_STRATIFY=true
 HIBLOCK_TEACHER_FORCE=true
 # Eval/infer: if size token is not a recognizable digit, default block size (snapped to candidates)
 HIBLOCK_INFER_FALLBACK="${HIBLOCK_INFER_FALLBACK:-8}"
-# Body must divide all candidates (LCM=64); 258 = up to 2 size tokens + 256 body
-MAX_COMPLETION_LENGTH="${MAX_COMPLETION_LENGTH:-258}"
+# Body must divide all candidates (LCM=128); 259 = three size-prefix tokens plus a 256-token body
+MAX_COMPLETION_LENGTH="${MAX_COMPLETION_LENGTH:-259}"
 
 # GPUs: set CUDA_VISIBLE_DEVICES and NUM_PROCESSES to the same count (3 or 4 OK).
 # TRL: (per_device_train_batch_size * num_processes) % num_generations == 0
@@ -99,7 +115,12 @@ CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}" accelerate launch \
   --hiblock_eval_domains "$HIBLOCK_EVAL_DOMAINS" \
   --max_completion_length "$MAX_COMPLETION_LENGTH" \
   --hiblock_block_size_candidates "$HIBLOCK_CANDIDATES" \
+  --hiblock_efficiency_mode "$HIBLOCK_EFFICIENCY_MODE" \
+  --hiblock_efficiency_warmup_steps "$HIBLOCK_EFFICIENCY_WARMUP_STEPS" \
+  --hiblock_min_prompt_length "$HIBLOCK_MIN_PROMPT_LENGTH" \
   --hiblock_efficiency_weight "$HIBLOCK_EFFICIENCY_WEIGHT" \
+  --beta "$BETA" \
+  --stable_drl_advantage_mode "$STABLE_DRL_ADVANTAGE_MODE" \
   ${HIBLOCK_GROUP_STRATIFY:+--hiblock_group_stratify true} \
   ${HIBLOCK_TEACHER_FORCE:+--hiblock_teacher_force_size_token true} \
   --hiblock_infer_fallback_block_size "$HIBLOCK_INFER_FALLBACK" \

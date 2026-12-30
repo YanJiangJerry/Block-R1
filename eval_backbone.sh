@@ -109,6 +109,13 @@ EVAL_DATASETS=("knights_and_knaves")
 
 # 6. Generation / inference settings
 GEN_LENGTHS=(256)
+HIBLOCK_EVAL="${HIBLOCK_EVAL:-0}"
+HIBLOCK_BLOCK_SIZE_CANDIDATES="${HIBLOCK_BLOCK_SIZE_CANDIDATES:-4,8,16,32,64,128}"
+HIBLOCK_ARGS=""
+if [ "$HIBLOCK_EVAL" = "1" ]; then
+  HIBLOCK_ARGS="--hiblock_eval --hiblock_block_size_candidates $HIBLOCK_BLOCK_SIZE_CANDIDATES"
+  GEN_LENGTHS=(259)
+fi
 block_size=32       # block length for diffusion
 batch_size=32       # reduce if OOM
 
@@ -185,7 +192,7 @@ for eval_dataset in "${EVAL_DATASETS[@]}"; do
       --gen_length "$gen_length" \
       --output_dir "$OUTPUT_DIR" \
       --model_path "$MODEL_PATH" \
-      $CKPT_ARG
+      $CKPT_ARG $HIBLOCK_ARGS
 
     echo ">>> [$MODEL_SHORT] Done: $eval_dataset @ gen_length=$gen_length"
   done

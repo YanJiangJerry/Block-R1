@@ -114,10 +114,54 @@ def _generate_batch(
     cfg_scale: float,
     remasking: str,
     use_dynamic_generate: bool,
+    use_hiblock_eval: bool = False,
+    hiblock_candidates=None,
+    hiblock_infer_fallback_block_size: int = 8,
 ):
-    """Benchmark decode: b1 uses ``dynamic_generate``; others use ``generate``."""
+    """Benchmark decode: hiblock predicts its block size, b1 uses dynamic_generate."""
     model.eval()
     with torch.no_grad():
+        if use_hiblock_eval:
+            from rl.trainers.hiblock_generate import generate_two_phase
+            from rl.trainers.train_utils import get_mask_id
+
+            candidates = [int(x) for x in (hiblock_candidates or [])]
+            if not candidates:
+                raise ValueError("HiBlock eval requires at least one block-size candidate")
+
+            def _hiblock_generate_fn(
+                current_model, prompt, gen_length, block_length, steps, **_kwargs
+            ):
+                return generate(
+                    current_model,
+                    prompt,
+                    tokenizer,
+                    steps=steps,
+                    gen_length=gen_length,
+                    block_length=block_length,
+                    temperature=temperature,
+                    cfg_scale=cfg_scale,
+                    remasking=remasking,
+                )
+
+            out, _, _ = generate_two_phase(
+                generate_fn=_hiblock_generate_fn,
+                model=model,
+                prompt=input_ids,
+                total_gen_length=gen_length,
+                steps=steps,
+                tokenizer=tokenizer,
+                candidates=candidates,
+                forced_block_sizes=None,
+                teacher_force_size_token=False,
+                fallback_block_size=block_length,
+                infer_fallback_block_size=hiblock_infer_fallback_block_size,
+                phase1_mode="constrained_logits",
+                mask_id=get_mask_id(tokenizer=tokenizer, model=model),
+                temperature=temperature,
+                cfg_scale=cfg_scale,
+            )
+            return out
         if use_dynamic_generate:
             out, _ = dynamic_generate(
                 model=model,
@@ -168,6 +212,9 @@ def evaluate(
     block_length=32,
     remasking="low_confidence",
     use_dynamic_generate: bool = False,
+    use_hiblock_eval: bool = False,
+    hiblock_candidates=None,
+    hiblock_infer_fallback_block_size: int = 8,
     real_time_callback=None,  # New callback for real-time actions
     dataset=None,  # Target dataset name for any dataset-specific handling (e.g. mbpp per-sample generation
 ):
@@ -203,6 +250,9 @@ def evaluate(
                     cfg_scale=cfg_scale,
                     remasking=remasking,
                     use_dynamic_generate=use_dynamic_generate,
+                    use_hiblock_eval=use_hiblock_eval,
+                    hiblock_candidates=hiblock_candidates,
+                    hiblock_infer_fallback_block_size=hiblock_infer_fallback_block_size,
                 )
                 texts = tokenizer.batch_decode(
                     out_mini[:, -gen_length:], skip_special_tokens=False
@@ -224,6 +274,9 @@ def evaluate(
                 cfg_scale=cfg_scale,
                 remasking=remasking,
                 use_dynamic_generate=use_dynamic_generate,
+                use_hiblock_eval=use_hiblock_eval,
+                hiblock_candidates=hiblock_candidates,
+                hiblock_infer_fallback_block_size=hiblock_infer_fallback_block_size,
             )
 
             generated_texts = tokenizer.batch_decode(
@@ -383,6 +436,23 @@ if __name__ == "__main__":
         default="low_confidence",
         help="Remasking strategy (passed to generate / dynamic_generate).",
     )
+    parser.add_argument(
+        "--hiblock_eval",
+        action="store_true",
+        help="Use HiBlock two-phase inference: predict a size prefix, then generate the body.",
+    )
+    parser.add_argument(
+        "--hiblock_block_size_candidates",
+        type=str,
+        default="4,8,16,32,64,128",
+        help="Comma-separated HiBlock block sizes.",
+    )
+    parser.add_argument(
+        "--hiblock_infer_fallback_block_size",
+        type=int,
+        default=8,
+        help="Fallback size when the predicted size prefix cannot be decoded.",
+    )
     args = parser.parse_args()
 
     trainer_type = str(args.trainer_type or "").strip()
@@ -414,6 +484,39 @@ if __name__ == "__main__":
     tokenizer = AutoTokenizer.from_pretrained(
         args.model_path, trust_remote_code=True, revision=revision
     )
+
+    hiblock_candidates = None
+    if args.hiblock_eval:
+        from rl.trainers.hiblock_utils import (
+            build_candidate_token_seqs,
+            filter_block_candidates,
+            filter_well_encoded_candidates,
+            max_prefix_tokens_from_seqs,
+            parse_candidate_str,
+        )
+
+        raw_candidates = parse_candidate_str(args.hiblock_block_size_candidates)
+        encodable = filter_well_encoded_candidates(tokenizer, raw_candidates)
+        if not encodable:
+            raise ValueError(
+                "No HiBlock candidates encode as exact decimal strings for this tokenizer"
+            )
+        max_prefix_tokens = max_prefix_tokens_from_seqs(
+            build_candidate_token_seqs(tokenizer, encodable)
+        )
+        body_gen_length = args.gen_length - max_prefix_tokens
+        if body_gen_length < 1:
+            raise ValueError(
+                f"gen_length={args.gen_length} is too short for a "
+                f"{max_prefix_tokens}-token HiBlock prefix"
+            )
+        hiblock_candidates = filter_block_candidates(encodable, body_gen_length)
+        if not hiblock_candidates:
+            raise ValueError(
+                f"No HiBlock candidate fits a {body_gen_length}-token body"
+            )
+        if dist.get_rank() == 0:
+            print(f"[eval.py] HiBlock two-phase eval, candidates={hiblock_candidates}")
 
     if args.checkpoint_path:
         # Universal Auto-Sanitization
@@ -542,6 +645,9 @@ if __name__ == "__main__":
             steps=args.diffusion_steps,
             remasking=str(args.remasking or "low_confidence"),
             use_dynamic_generate=use_dynamic_generate,
+            use_hiblock_eval=bool(args.hiblock_eval),
+            hiblock_candidates=hiblock_candidates,
+            hiblock_infer_fallback_block_size=int(args.hiblock_infer_fallback_block_size),
             real_time_callback=real_time_callback,
             dataset=args.dataset,
         )

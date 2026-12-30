@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import random
@@ -265,6 +266,31 @@ Your step-by-step solving process
 
 # Shared Sudoku train prompt (ESPO / non-b1 / Block-GRPO). b1_* trainers use \\block variant below.
 SUDOKU_ESPO_SYSTEM_PROMPT = SUDOKU_BENCHMARK_SYSTEM_PROMPT
+
+HIBLOCK_MATH_SYSTEM_PROMPT = """You are a math expert. You will be given a question to solve. Solve it step by step.
+Respond in the following format:
+<reasoning>
+Your reasoning here
+</reasoning>
+<answer>
+\\boxed{...}
+</answer>"""
+
+HIBLOCK_COUNTDOWN_SYSTEM_PROMPT = """You are a mathematical expert solving Countdown puzzles.
+
+Rules:
+- Use ONLY the numbers in the input list, each exactly once.
+- Operators: +, -, *, /
+- Put step-by-step work in <reasoning>.
+- Put only the final arithmetic expression in <answer> (no '=', no target number).
+
+Format:
+<reasoning>
+...
+</reasoning>
+<answer>
+expression here
+</answer>"""
 
 
 def _set_block_grpo_base_prompts() -> None:
@@ -599,10 +625,33 @@ def get_math_questions_opsd(split="train", add_ref: bool = False) -> Dataset:
     )  # type: ignore
 
 
+def _countdown_heldout_keys() -> set:
+    """Benchmark items from countdown_cd3_test.jsonl, kept out of the training pool."""
+    path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "../dataset/countdown_cd3_test.jsonl"
+    )
+    keys = set()
+    with open(path) as fh:
+        for line in fh:
+            row = json.loads(line)
+            nums = tuple(sorted(int(x) for x in str(row["input"]).split(",")))
+            keys.add((nums, int(row["output"])))
+    return keys
+
+
+def _drop_countdown_heldout(data):
+    keys = _countdown_heldout_keys()
+    return data.filter(
+        lambda x: (tuple(sorted(int(n) for n in x["nums"])), int(x["target"])) not in keys
+    )
+
+
 def get_countdown_questions_opsd(split="train") -> Dataset:
     """Countdown loader aligned with d-OPSD prompt (boxed final expression)."""
     set_opsd_prompts()
     data = load_dataset("Jiayi-Pan/Countdown-Tasks-3to4", split=split)
+    if split == "train":
+        data = _drop_countdown_heldout(data)
     data = data.filter(lambda x: len(x["nums"]) == 3)
     return data.map(
         lambda x: {
@@ -645,6 +694,10 @@ def get_sudoku_questions_opsd() -> Dataset:
     sudoku_file_path = "../dataset/4x4_sudoku_unique_puzzles.csv"
     sudoku_file_path = os.path.join(cur_path, sudoku_file_path)
     df = pd.read_csv(sudoku_file_path, dtype={"Puzzle": str, "Solution": str})
+    _held = pd.read_csv(
+        os.path.join(cur_path, "../dataset/4x4_test_sudoku.csv"), dtype={"Puzzle": str}
+    )["Puzzle"]
+    df = df[~df["Puzzle"].isin(set(_held))].reset_index(drop=True)
     data = Dataset.from_pandas(df)
     return data.map(
         lambda x: {
@@ -703,6 +756,8 @@ def format_countdown_prompt(nums, target) -> str:
 
 def get_countdown_questions(split="train") -> Dataset:
     data = load_dataset("Jiayi-Pan/Countdown-Tasks-3to4", split=split)
+    if split == "train":
+        data = _drop_countdown_heldout(data)
     data = data.filter(lambda x: len(x["nums"]) == 3)
 
     return data.map(
@@ -725,6 +780,10 @@ def get_sudoku_questions() -> Dataset:
     sudoku_file_path = "../dataset/4x4_sudoku_unique_puzzles.csv"
     sudoku_file_path = os.path.join(cur_path, sudoku_file_path)
     df = pd.read_csv(sudoku_file_path, dtype={"Puzzle": str, "Solution": str})
+    _held = pd.read_csv(
+        os.path.join(cur_path, "../dataset/4x4_test_sudoku.csv"), dtype={"Puzzle": str}
+    )["Puzzle"]
+    df = df[~df["Puzzle"].isin(set(_held))].reset_index(drop=True)
     data = Dataset.from_pandas(df)
 
     return data.map(

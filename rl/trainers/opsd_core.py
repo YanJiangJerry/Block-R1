@@ -235,6 +235,7 @@ def generate_with_trajectory(
     apply_logits_shift: Optional[Callable[[torch.Tensor, Any], torch.Tensor]] = None,
     add_gumbel_noise_fn: Optional[Callable] = None,
     get_num_transfer_tokens_fn: Optional[Callable] = None,
+    record_all_steps: bool = False,
 ) -> Tuple[torch.Tensor, List[torch.Tensor]]:
     """Block diffusion generation with denoising trajectory (d-OPSD style)."""
     if add_gumbel_noise_fn is None:
@@ -277,7 +278,7 @@ def generate_with_trajectory(
                     should_append = bool((current_seq[:first_eos_pos] == mask_id).any().item())
                 if num_block == num_blocks - 1:
                     should_append = False
-                if should_append:
+                if record_all_steps or should_append:
                     trajectory.append(x.clone())
 
                 if cfg_scale > 0.0:
@@ -319,4 +320,6 @@ def generate_with_trajectory(
                         transfer_index[j, select_index] = True
                 x[transfer_index] = x0[transfer_index]
 
+        if record_all_steps and (not trajectory or not torch.equal(trajectory[-1], x)):
+            trajectory.append(x.clone())
         return x, trajectory
